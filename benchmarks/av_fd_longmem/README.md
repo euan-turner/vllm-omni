@@ -433,7 +433,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
    python -m benchmarks.av_fd_longmem set-items --source omniinteract --omniinteract-root "$OI" --n 5 --asr-device cuda:0
    ```
 
-   - **Picking.** Grounded candidates are taken in order. For StreamArena the
+   - **Picking.** Grounded candidates are taken in order (since 2026-11-26, grounded first and then ungrounded: see [M4 build](#m4-build-2026-11-26)). For StreamArena the
      quotas are per stratum (`zh`, `en`, `zh+en`; the video language), with
      modalities spread within each stratum. The M3 English items are both from
      pure `en` videos. Sets built before 2026-11-26 have no `stratum` field
@@ -616,7 +616,7 @@ M6 plan building.
   | --- | --- | --- |
   | OmniInteract | `zh` | 40 |
   | StreamArena | `zh` | 20 |
-  | StreamArena | `en` | every grounded candidate (about 20–25 expected) |
+  | StreamArena | `en` | every grounded candidate (about 20–25 expected); built: all 38, grounding being advisory ([M4 build](#m4-build-2026-11-26)) |
   | StreamArena | `zh+en` | 20 |
 
   The pure `en` pool is too small for a fixed 30: 38 single-window survivors
@@ -690,6 +690,129 @@ check by ear. The retention curves of M6 are the claims that need a calibrated
 judge. The LLM verdict is one call on a 4-bit model, and the same
 `answer_match` prompt also grounds items, so selection and scoring errors can
 correlate.
+
+## M4 build (2026-11-26)
+
+### Commands
+
+The LLM and VLM serve as in [M3](#models). A fresh `set-items` needs the TTS
+server **and** the LLM and VLM, since it speaks and leak-checks each candidate
+in turn. The M4 queries were all synthesised (with TTS on GPU 0 in place of the
+LLM) before leakage checks needed the LLM, so the final `set-items` ran from the
+TTS cache (`cache/tts/`) with only the LLM and VLM. Serving all three on two
+32 GB GPUs is not worked out yet. ASR runs on GPU 0 next to whichever server is
+there (the stages default to CPU, which is about 50× slower for
+whisper-large-v3). Next to ASR the LLM is served with
+`--gpu-memory-utilization 0.65`, not 0.9. ASR peaks at about 7.4 GB on long
+filler clips, so 0.75 still ran out of memory. At 0.65 the LLM uses 17.4 GB.
+
+```bash
+# GPU 0: LLM, GPU 1: VLM
+python -m benchmarks.av_fd_longmem set-annotate --set m4 --source streamarena --asr-device cuda:0
+python -m benchmarks.av_fd_longmem set-annotate --set m4 --source omniinteract --omniinteract-root "$OI" --n 100 --asr-device cuda:0
+# set-items: TTS, LLM and VLM (here: queries already in cache/tts/, so LLM and VLM only)
+python -m benchmarks.av_fd_longmem set-items --set m4 --source streamarena --per-stratum zh=20 en=38 zh+en=20 --asr-device cuda:0
+python -m benchmarks.av_fd_longmem set-items --set m4 --source omniinteract --omniinteract-root "$OI" --n 40 --asr-device cuda:0
+python -m benchmarks.av_fd_longmem set-plans --set m4 --source streamarena --asr-device cuda:0
+python -m benchmarks.av_fd_longmem set-plans --set m4 --source omniinteract --asr-device cuda:0
+```
+
+The OmniInteract sample is prefix-stable, so `--n 100` contains the M3
+candidates and reuses their cached replies.
+
+### Rule changes (Euan, 2026-11-26)
+
+- **Grounding is advisory.** `not_grounded` no longer excludes a candidate. The
+  verdict orders picking: grounded candidates first, with modalities spread
+  within the grounded tier, then ungrounded ones up to the quota. The G=0
+  control on MiniCPM-o decides validity.
+- **Visual grounding** needs only the LLM's match on the VLM's unprompted
+  answer. The VLM's `answerable` flag is recorded but no longer required.
+- **Audio grounding** accepts the LLM's quote when its best-aligned substring
+  CER against the transcript is ≤ 0.3 (`QUOTE_MAX_CER`), not only an exact
+  match. A one-character quote still has to match exactly.
+- **Malformed replies fail closed.** A reply without a valid JSON object is
+  cached with its `reply_error` and replaced by the conservative output: not
+  grounded, not visible, or leaking. A failed rewrite, short answer or
+  StreamArena tag call excludes the candidate (`reply_error`). Scoring's
+  `answer_match` still raises, because there the conservative verdict depends
+  on the control. Each candidate lists its failures in `reply_errors`.
+- **`evidence_too_long`:** StreamArena evidence over 40 chunks (the VLM's image
+  limit) is excluded. It hits one `zh+en` item, `sa-d8Vz8FTH_pQ-2` (44 s), whose
+  long spoken query would also overflow the 60-unit G=0 context.
+- **Query clips get no speech leakage scan.** Their backdrop is muted, so the
+  only speech is the query, which can contain its own answer key (是 in a
+  yes/no question). The VLM frame check stays. Filler clips keep both checks.
+- **No speech leakage scan for short keys.** If any answer key is one character
+  or a number of at most two digits (`build.speech_scannable`), filler gets the
+  VLM frame check only. Such keys occur in almost any speech (是; 一个 is read
+  as 1), so the scan excluded fresh filler every round and `set-plans` could not
+  settle (`sa-M5wj1RymacM-11`, answer `1`). Speech leakage for these items is
+  unchecked: 27 of 78 StreamArena items and 5 of 40 OmniInteract items.
+- **Visual leakage is answer-free** (filler and query backdrops). Each 30-frame
+  window gets the grounding read: the VLM answers the query without seeing the
+  answer, and the window leaks when the VLM calls the frames `answerable` **and**
+  the LLM judges its answer a match. A malformed VLM reply leaks. The
+  answer-shown `leakage` prompt was removed. Shown the answer, the VLM restated
+  it: for `oi-1q1a-0033-6` (colour of an "M" logo, 黄色), 16 of its 18 hits read
+  only "The M logo is yellow.", so `set-plans` could not settle. The
+  `answerable` conjunct keeps a chance match of a best guess (a colour, 是) from
+  counting as leakage. Leakage checks now need the LLM as well as the VLM.
+- **A bare `false` from `visual_read` means not answerable.** The VLM often
+  replies just `false` on English questions: 520 times in the first M4 leakage
+  pass. Failing closed, 99 of the 114 leaking StreamArena filler checks were
+  this artifact. `Prompt.bare_replies` maps such a reply to its meaning
+  (`answerable: false`, no answer) when it is read, cached replies included.
+  The record keeps the raw reply and notes `bare_reply`. Any other malformed
+  reply still fails closed.
+- **Unsettled leakage keeps the item.** An item whose filler checks still hit new
+  clips after 5 rounds keeps the filler excluded so far and is flagged
+  `leakage_unsettled` in `items.jsonl`, and the blind control decides. The
+  case was `sa-M5wj1RymacM-7` ("what is AI's way of thinking increasingly
+  like?" → 人类): the VLM answered "more like a human" from volleyball frames
+  and called it answerable, so the hits came from a question that gives its
+  answer away, not from the filler. A filler clip that really leaks would go
+  uncaught for these items.
+- **Short StreamArena filler clips** play only the frames they have. Four clips
+  cut at the end of their source video decode one frame short (for example
+  144 frames for 145 chunks).
+- **OmniInteract backdrops** are cut at 60 s and then at 130 s into each of the
+  38 cooking clips (all at least 200 s long), so 40 items get unique backdrops.
+- **TTS round trip:** Chinese numerals are read as digits on both sides
+  (Paraformer writes 1945 as 一九四五), × = + are read as 乘 等于 加, and a
+  failed synthesis is retried up to 3 times (the server samples).
+
+### Candidates
+
+| Source | Stratum | Candidates | Eligible | Grounded | Items |
+| --- | --- | --- | --- | --- | --- |
+| OmniInteract | `zh` | 100 | 100 | 45 | 40 (all grounded) |
+| StreamArena | `zh` | 51 | 51 | 34 | 20 (all grounded) |
+| StreamArena | `en` | 39 | 38 | 11 | 38 (11 grounded) |
+| StreamArena | `zh+en` | 82 | 64 | 22 | 20 (all grounded) |
+
+StreamArena exclusions: `multi_window` 18, `evidence_too_long` 1. There were 4
+malformed VLM `visual_read` replies (3 bare `false`, 1 bare answer).
+
+The looser grounding rules moved little (`en` 10 → 11, `zh` 32 → 34); English is
+kept by making grounding advisory. Under the strict rules, 28 of the 38 English
+candidates failed grounding:
+
+| Cause | Items |
+| --- | --- |
+| VLM miscounts (letters, rows, points, plants, dribbles) | 8 |
+| VLM misreads fine text: spreadsheet cells, small signs, a hand gesture | 6 |
+| VLM says the answer isn't shown (stall prices, flags, driving signage) | 5 |
+| VLM reply malformed, failed closed | 3 |
+| Item looks unusable: outside knowledge, evidence window off, needs the whole game | 6 |
+
+The audio route never grounded an English item. 27 of the 28 are declared
+visual, and the LLM's "quotes" were the reference answer, absent from the
+transcript. 21 of the 28 are tutorial screen recordings or walking and
+driving videos: counting and fine text at stream resolution. A failure here
+means the 7B VLM failed, not that MiniCPM-o will. Ungrounded English
+candidates may be revisited with a stronger VLM, or with English items from
+other sources, when the large set is built.
 
 ## Output layout
 
