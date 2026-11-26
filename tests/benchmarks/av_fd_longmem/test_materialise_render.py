@@ -14,9 +14,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from benchmarks.av_fd_longmem import tts
 from benchmarks.av_fd_longmem.materialise import cut_query_clip, cut_source_clip, probe_clip
 from benchmarks.av_fd_longmem.render import render_units
 from benchmarks.av_fd_longmem.schema import Segment, SessionPlan
+from benchmarks.av_fd_longmem.tts import round_trip_cer
 
 pytestmark = [
     pytest.mark.core_model,
@@ -102,3 +104,37 @@ def test_segments_that_leave_a_hole_are_refused(source: Path, tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="expected 0"):
         list(render_units(plan, tmp_path))
+
+
+def test_tts_round_trip_reads_chinese_numerals_as_digits() -> None:
+    assert (
+        round_trip_cer("前面说到的该演讲者在1945年进入了哪个大学", "前面说到的该演讲者在一九四五年进入了哪个大学")
+        == 0.0
+    )
+    assert round_trip_cer("之前看到的一个杯子", "之前看到的1个杯子") == 0.0
+    assert round_trip_cer("在1945年", "在1946年") > 0.0
+
+
+def test_tts_round_trip_reads_operators_as_spoken() -> None:
+    assert round_trip_cer("之前看到的5×5=25的计算结果对吗？", "之前看到的五乘五等于二十五的计算结果对吗") == 0.0
+
+
+def test_synthesise_retries_a_failed_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Response:
+        content = b"RIFF"
+
+        def raise_for_status(self) -> None:
+            pass
+
+    monkeypatch.setattr(tts.httpx, "post", lambda *a, **k: _Response())
+    heard = iter(["乱七八糟", "之前看到的杯子"])
+
+    query = tts.synthesise(
+        "之前看到的杯子", "zh", base_url="http://x", cache_dir=tmp_path, transcribe=lambda wav: next(heard)
+    )
+
+    assert query.round_trip_cer == 0.0
+
+    never = iter(["乱七八糟"] * tts.TTS_ATTEMPTS)
+    with pytest.raises(ValueError, match="failed 3 times"):
+        tts.synthesise("之前的门", "zh", base_url="http://x", cache_dir=tmp_path, transcribe=lambda wav: next(never))
