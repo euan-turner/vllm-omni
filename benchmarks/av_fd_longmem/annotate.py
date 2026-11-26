@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""LLM and VLM annotation of candidate items: query rewrite, tags, grounding and leakage.
+"""LLM and VLM annotation of candidate items: query rewrite, tags and grounding (the read is reused for leakage).
 
 Each function sends one versioned prompt through ``llm.CachedChat`` and
 returns the parsed reply with its provenance. The text-only LLM rewrites and
 tags questions, compares answers and reads evidence
 transcripts. The VLM looks at a clip's frames exactly as the stream delivers
 them (1 fps, the rendered JPEGs) and says whether the answer can be seen.
+
+A reply that breaks its prompt's schema fails closed (decision 2026-11-26):
+the function returns the conservative output (not grounded, not visible)
+with ``reply_error`` set. Prompts with no conservative output (rewrite,
+short answer, StreamArena tags) return a placeholder, and the caller excludes
+the candidate. ``answers_match`` raises unless the caller passes ``fallback``,
+because which verdict is conservative depends on the caller.
 
 Design: plan §1a steps 4–6 and §1b steps 3–4 and 7, §3 confound controls
 (``~/.claude/plans/we-previously-worked-on-wiggly-octopus-…md``).
@@ -160,19 +167,8 @@ VISUAL_READ = Prompt(
     ),
     schema=_object({"observation": _text(400), "answer": _text(200), "answerable": _BOOL}),
     max_tokens=384,
-)
-
-LEAKAGE = Prompt(
-    prompt_id="leakage",
-    version=2,
-    system=(
-        "You see consecutive frames of an unrelated filler video, one per second, labelled by time. A question and "
-        "its reference answer about a DIFFERENT video follow. Decide whether these frames would let a viewer answer "
-        "the question: the same object, text or number visible together with what the question asks about. "
-        "Coincidental similar objects without the answer do not count. Describe briefly, then decide."
-    ),
-    schema=_object({"observation": _text(400), "shows_answer": _BOOL, "frame_s": {"type": "integer"}}),
-    max_tokens=256,
+    #: The VLM often replies a bare ``false`` on English questions (520 times in the M4 leakage checks).
+    bare_replies={"false": {"observation": "", "answer": "", "answerable": False}},
 )
 
 
@@ -180,19 +176,26 @@ LEAKAGE = Prompt(
 class Annotation:
     output: dict[str, Any]
     provenance: dict[str, Any]
+    reply_error: str | None = None
 
 
-def _annotation(chat: CachedChat, prompt: Prompt, content: str | Sequence[dict[str, Any]]) -> Annotation:
-    result = chat.ask(prompt, content)
-    return Annotation(result.output, result.provenance())
+def _annotation(
+    chat: CachedChat,
+    prompt: Prompt,
+    content: str | Sequence[dict[str, Any]],
+    fallback: dict[str, Any] | None,
+) -> Annotation:
+    result = chat.ask(prompt, content, fallback=fallback)
+    return Annotation(result.output, result.provenance(), result.reply_error)
 
 
 def rewrite_omniinteract(llm: CachedChat, question: str, answer: str) -> Annotation:
-    return _annotation(llm, REWRITE_OMNIINTERACT, f"原问题：{question}\n原答案：{answer}")
+    placeholder = {"query": "", "answer": "", "modality": "av", "standalone": False}
+    return _annotation(llm, REWRITE_OMNIINTERACT, f"原问题：{question}\n原答案：{answer}", placeholder)
 
 
 def short_answer(llm: CachedChat, question: str, answer: str) -> Annotation:
-    return _annotation(llm, SHORT_ANSWER, f"问题：{question}\n原答案：{answer}")
+    return _annotation(llm, SHORT_ANSWER, f"问题：{question}\n原答案：{answer}", {"answer": "", "aliases": []})
 
 
 def reference_answer(answer: str, aliases: Sequence[str]) -> str:
@@ -206,12 +209,21 @@ def reference_answer(answer: str, aliases: Sequence[str]) -> str:
 
 def annotate_streamarena(llm: CachedChat, question: str, answer: str, hints: Sequence[str]) -> Annotation:
     hint = " / ".join(hints) or "(none)"
-    return _annotation(llm, ANNOTATE_STREAMARENA, f"Question: {question}\nAnswer: {answer}\nEvidence hint: {hint}")
-
-
-def answers_match(llm: CachedChat, question: str, reference: str, candidate: str) -> Annotation:
+    placeholder = {"relative_time": False, "non_standalone": False, "present_referent": False, "modality": "av"}
     return _annotation(
-        llm, ANSWER_MATCH, f"Question: {question}\nReference answer: {reference}\nCandidate answer: {candidate}"
+        llm, ANNOTATE_STREAMARENA, f"Question: {question}\nAnswer: {answer}\nEvidence hint: {hint}", placeholder
+    )
+
+
+def answers_match(
+    llm: CachedChat, question: str, reference: str, candidate: str, *, fallback: bool | None = None
+) -> Annotation:
+    """The LLM's match verdict; an unparsable reply raises, or yields ``match=fallback`` when one is given."""
+    return _annotation(
+        llm,
+        ANSWER_MATCH,
+        f"Question: {question}\nReference answer: {reference}\nCandidate answer: {candidate}",
+        None if fallback is None else {"match": fallback},
     )
 
 
@@ -220,6 +232,7 @@ def ground_audio(llm: CachedChat, transcript: str, question: str, answer: str) -
         llm,
         GROUND_AUDIO,
         f"Transcript: {transcript or '(no speech)'}\nQuestion: {question}\nReference answer: {answer}",
+        {"quote": "", "stated": False},
     )
 
 
@@ -239,16 +252,18 @@ def _frames_content(frames: Sequence[bytes], first_s: int, text: str) -> list[di
 
 def ground_visual(vlm: CachedChat, frames: Sequence[bytes], question: str, answer: str) -> Annotation:
     return _annotation(
-        vlm, GROUND_VISUAL, _frames_content(frames, 0, f"Question: {question}\nReference answer: {answer}")
+        vlm,
+        GROUND_VISUAL,
+        _frames_content(frames, 0, f"Question: {question}\nReference answer: {answer}"),
+        {"observation": "", "visible": "no", "frame_s": -1},
     )
 
 
 def visual_read(vlm: CachedChat, frames: Sequence[bytes], question: str) -> Annotation:
     """The VLM's own answer from the frames, without being shown the reference answer."""
-    return _annotation(vlm, VISUAL_READ, _frames_content(frames, 0, f"Question: {question}"))
-
-
-def leakage(vlm: CachedChat, frames: Sequence[bytes], first_s: int, question: str, answer: str) -> Annotation:
     return _annotation(
-        vlm, LEAKAGE, _frames_content(frames, first_s, f"Question: {question}\nReference answer: {answer}")
+        vlm,
+        VISUAL_READ,
+        _frames_content(frames, 0, f"Question: {question}"),
+        {"observation": "", "answer": "", "answerable": False},
     )

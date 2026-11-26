@@ -71,6 +71,7 @@ class Item:
     task: str = "reactive"
     domain: str | None = None
     filler_exclude: list[str] = field(default_factory=list)  # filler_ids that show or say this item's answer
+    leakage_unsettled: bool = False  # leakage still hit new filler after the last check round; plans kept (2026-11-26)
     schema_version: int = SCHEMA_VERSION
 
 

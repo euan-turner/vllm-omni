@@ -4,7 +4,12 @@
 
 Every call runs at temperature 0 and asks for a JSON object; the reply is
 parsed and checked against the prompt's schema on the client (required keys,
-types, enums), and a reply that fails the check raises. Server-side guided
+types, enums). A reply that fails the check, or is cut at ``max_tokens``, raises, unless the caller passes
+a ``fallback``: then the raw reply is cached with its ``reply_error`` and the
+caller's fallback output is returned in its place (the fallback itself is not
+cached, so the calling code alone decides it). A prompt's ``bare_replies`` give the output of
+bare replies with one unambiguous meaning (``false``); they are applied when a
+reply is read, so cached replies follow the current table. Server-side guided
 decoding is not used: with xgrammar, compact JSON derailed both models and
 whitespace-tolerant JSON let them loop on whitespace (2026-11-25). Replies are
 cached on disk under ``<cache_dir>/<sha256>.json``. The key covers the model,
@@ -24,7 +29,7 @@ import base64
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +59,8 @@ class Prompt:
     system: str
     schema: dict[str, Any]
     max_tokens: int = 512
+    #: Bare replies with one unambiguous meaning, as the output they stand for (not part of the cache key).
+    bare_replies: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -65,14 +72,21 @@ class ChatResult:
     prompt_id: str
     prompt_version: int
     cached: bool
+    reply_error: str | None = None
+    bare_reply: str | None = None
 
     def provenance(self) -> dict[str, Any]:
-        return {
+        record = {
             "model": self.model,
             "revision": self.revision,
             "prompt": f"{self.prompt_id}@v{self.prompt_version}",
             "key": self.key,
         }
+        if self.reply_error:
+            record["reply_error"] = self.reply_error
+        if self.bare_reply:
+            record["bare_reply"] = self.bare_reply
+        return record
 
 
 def jpeg_part(jpeg: bytes) -> dict[str, Any]:
@@ -132,7 +146,10 @@ def parse_reply(raw: str, schema: dict[str, Any]) -> dict[str, Any]:
 
 
 class CachedChat:
-    """``ask(prompt, user_content)`` returns the parsed JSON reply, from the cache if the same call was made before."""
+    """``ask(prompt, user_content)`` returns the parsed JSON reply, from the cache if the same call was made before.
+
+    ``ask(..., fallback=output)`` returns ``output``, with ``reply_error`` set, when the reply fails the schema check.
+    """
 
     def __init__(self, model: ChatModel, cache_dir: Path, *, timeout_s: float = 600.0) -> None:
         self._model = model
@@ -152,7 +169,13 @@ class CachedChat:
             "max_tokens": prompt.max_tokens,
         }
 
-    def ask(self, prompt: Prompt, user_content: str | Sequence[dict[str, Any]]) -> ChatResult:
+    def ask(
+        self,
+        prompt: Prompt,
+        user_content: str | Sequence[dict[str, Any]],
+        *,
+        fallback: dict[str, Any] | None = None,
+    ) -> ChatResult:
         request = self._request(prompt, user_content)
         identity = {
             "revision": self._model.revision,
@@ -164,6 +187,8 @@ class CachedChat:
         path = self._cache_dir / f"{key}.json"
         if path.exists():
             record = json.loads(path.read_text(encoding="utf-8"))
+            if "reply_error" in record:
+                return self._fallback(record["raw"], record["reply_error"], fallback, key, prompt, cached=True)
             return self._result(record["output"], key, prompt, cached=True)
         response = httpx.post(
             f"{self._model.base_url.rstrip('/')}/v1/chat/completions", json=request, timeout=self._timeout_s
@@ -171,9 +196,14 @@ class CachedChat:
         response.raise_for_status()
         choice = response.json()["choices"][0]
         raw = choice["message"]["content"]
+        output: dict[str, Any] | None = None
         if choice.get("finish_reason") == "length":
-            raise ValueError(f"{prompt.prompt_id}: reply cut at max_tokens={prompt.max_tokens}: {raw[-200:]!r}")
-        output = parse_reply(raw, prompt.schema)
+            error: str | None = f"{prompt.prompt_id}: reply cut at max_tokens={prompt.max_tokens}: {raw[-200:]!r}"
+        else:
+            try:
+                output, error = parse_reply(raw, prompt.schema), None
+            except ValueError as exc:
+                error = f"{prompt.prompt_id}: {exc}"
         record = {
             **identity,
             "request": {
@@ -181,11 +211,24 @@ class CachedChat:
                 "messages": [{**m, "content": _redact_images(m["content"])} for m in request["messages"]],
             },
             "raw": raw,
-            "output": output,
+            **({"output": output} if error is None else {"reply_error": error}),
         }
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        if error is not None:
+            return self._fallback(raw, error, fallback, key, prompt, cached=False)
+        assert output is not None
         return self._result(output, key, prompt, cached=False)
+
+    def _fallback(
+        self, raw: str, error: str, fallback: dict[str, Any] | None, key: str, prompt: Prompt, *, cached: bool
+    ) -> ChatResult:
+        bare = raw.strip()
+        if bare in prompt.bare_replies:
+            return replace(self._result(dict(prompt.bare_replies[bare]), key, prompt, cached=cached), bare_reply=bare)
+        if fallback is None:
+            raise ValueError(error)
+        return replace(self._result(dict(fallback), key, prompt, cached=cached), reply_error=error)
 
     def _result(self, output: dict[str, Any], key: str, prompt: Prompt, *, cached: bool) -> ChatResult:
         return ChatResult(

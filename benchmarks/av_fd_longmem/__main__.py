@@ -316,7 +316,8 @@ def _set_plans(args: argparse.Namespace) -> int:
     items, filler = load_set(paths)
     items, plans = build_plans(paths, items, filler, models)
     for item in items:
-        print(f"{item.item_id}: filler_exclude={item.filler_exclude}")
+        unsettled = " LEAKAGE UNSETTLED" if item.leakage_unsettled else ""
+        print(f"{item.item_id}: filler_exclude={item.filler_exclude}{unsettled}")
     for plan in plans:
         print(f"{plan.plan_id}: {plan.kind} {plan.total_chunks} chunks, gaps {[p.gap_chunks for p in plan.probes]}")
     return 0

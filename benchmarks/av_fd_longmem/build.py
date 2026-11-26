@@ -9,27 +9,36 @@ Stages, each resumable (LLM/VLM calls are cached, clips are cut deterministicall
    (``annotate.SHORT_ANSWER``: shortest answer plus aliases), LLM tags, evidence clip, ASR of the
    evidence audio and grounding, one record per candidate in
    ``<source>/sets/<set>/candidates.jsonl`` (excluded candidates keep their reason).
-   *Grounded* = the VLM answers the question correctly from the evidence frames
-   without seeing the answer, or the LLM finds the answer stated in the evidence
-   transcript and its quote really occurs in the transcript (the LLM otherwise
-   invents quotes). The VLM's answer-given verdict is recorded but not used: on
-   the M3 StreamArena candidates it said "no" even where its own observation
-   stated the answer.
-2. ``build_items``: picks ``n`` grounded candidates (StreamArena: quotas per stratum ``zh``,
-   ``en``, ``zh+en``), speaks their queries (TTS),
-   lays each over a leakage-checked backdrop and writes ``items.jsonl`` and the
-   set's ``filler.jsonl``.
+   *Grounded* = the LLM judges the VLM's own answer from the evidence frames (it is not
+   shown the answer) a match, or the LLM finds the answer stated in the evidence
+   transcript and its quote occurs there (substring CER <= ``QUOTE_MAX_CER``; the LLM
+   otherwise invents quotes). Grounding is advisory (decision 2026-11-26): it orders
+   picking, and the model's own G=0 control decides validity. The VLM's answer-given
+   verdict is recorded but not used: on the M3 StreamArena candidates it said "no" even
+   where its own observation stated the answer.
+2. ``build_items``: picks ``n`` candidates, grounded first (StreamArena: quotas per stratum
+   ``zh``, ``en``, ``zh+en``), speaks their queries (TTS), lays each over a backdrop
+   checked for visual leakage (its audio is muted, so only the query is heard) and writes
+   ``items.jsonl`` and the set's ``filler.jsonl``.
 3. ``build_plans``: per item, a G=0 control, its blind control and both modality
    ablations (context window, 60 units), and single-probe retention plans
    (basic window). Every filler clip an item's plans play is checked for leakage
    by the VLM (frames) and by an ASR keyword scan (speech). A hit adds the clip
    to the item's ``filler_exclude`` and all of that item's plans are rebuilt, so
-   filler stays nested across lags.
+   filler stays nested across lags. An item still hitting new filler after
+   ``MAX_LEAKAGE_ROUNDS`` keeps its plans and is flagged ``leakage_unsettled``: its
+   hits come from a question that gives its answer away, which the blind control
+   decides (Euan, 2026-11-26).
 
 Filler: OmniInteract uses runs of 1q1a clips that are not the source of any
 item in the set (domain unset: the OmniInteract taxonomy is open, plan Q2).
 StreamArena uses filler of the item's stratum (video language: ``zh``, ``en``
 or ``zh+en``) from videos of a different ``L1``. Backdrops are removed from the filler pool of the whole set.
+
+LLM/VLM replies that break their schema fail closed (``annotate``; decision
+2026-11-26): a grounding check counts as failed, a leakage window as leaking, and
+a failed rewrite, short answer or StreamArena tag call excludes the candidate
+(reason ``reply_error``). Each record lists its failures in ``reply_errors``.
 
 Design: plan §1a, §1b, §2, §3 and §8 M3 (``~/.claude/plans/we-previously-worked-on-wiggly-octopus-…md``).
 External dependencies: an LLM and a VLM (``llm.CachedChat``), a Qwen3-TTS server (``tts.py``),
@@ -78,6 +87,12 @@ RETENTION_CONDITION = {"window_mode": "basic", "temperature": 0.0}
 #: Retention lags per source (Euan, 2026-11-25): SA evidence is ~15 chunks, so G=60 would be partly evicted.
 RETENTION_LAGS = {"omniinteract": (60, 300), "streamarena": (30, 300)}
 LEAKAGE_WINDOW_FRAMES = 30
+#: Highest substring CER at which the LLM's audio quote counts as found in the evidence transcript.
+QUOTE_MAX_CER = 0.3
+#: Backdrop offsets into each OmniInteract cooking clip (all >= 200 s); later offsets are used once earlier run out.
+OMNIINTERACT_BACKDROP_OFFSETS_S = (BACKDROP_START_S, 130)
+#: The VLM server's ``--limit-mm-per-prompt`` image count; longer evidence is excluded (Euan, 2026-11-26).
+VLM_MAX_FRAMES = 40
 OMNIINTERACT_FILLER_POOL_CHUNKS = 4000
 MAX_LEAKAGE_ROUNDS = 5
 
@@ -133,25 +148,33 @@ def _pilot_clips() -> set[str]:
 # --- stage 1: candidates -------------------------------------------------------------------------------------
 
 
+def transcript_quote_cer(quote: str, transcript: str) -> float | None:
+    """CER of the LLM's quote against its best-aligned stretch of the transcript; ``None`` for an empty quote."""
+    normalised = normalise(quote)
+    return oi.substring_cer(normalised, normalise(transcript)) if normalised else None
+
+
 def _ground(
     models: Models, lang: str, clip: Path, chunks: int, query: str, answer: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     frames = an.clip_frames(clip, chunks)
     read = an.visual_read(models.vlm, frames, query)
-    read_match = an.answers_match(models.llm, query, answer, str(read.output["answer"]))
+    read_match = an.answers_match(models.llm, query, answer, str(read.output["answer"]), fallback=False)
     given = an.ground_visual(models.vlm, frames, query, answer)
     transcript = models.transcribe(lang, read_audio_f32(clip))
     heard = an.ground_audio(models.llm, transcript, query, answer)
-    visual = bool(read.output["answerable"]) and bool(read_match.output["match"])
-    quote = normalise(str(heard.output["quote"]))
-    audio = bool(heard.output["stated"]) and bool(quote) and quote in normalise(transcript)
+    visual = bool(read_match.output["match"])
+    quote_cer = transcript_quote_cer(str(heard.output["quote"]), transcript)
+    quote_found = quote_cer is not None and quote_cer <= QUOTE_MAX_CER
+    audio = bool(heard.output["stated"]) and quote_found
     grounding = {
         "visual_read": read.output,
         "visual_read_match": read_match.output["match"],
         "visual_given": given.output,
         "audio_transcript": transcript,
         "audio": heard.output,
-        "audio_quote_in_transcript": bool(quote) and quote in normalise(transcript),
+        "audio_quote_cer": quote_cer,
+        "audio_quote_in_transcript": quote_found,
         "visual": visual,
         "audio_stated": audio,
         "grounded": visual or audio,
@@ -159,11 +182,15 @@ def _ground(
     return grounding, [read.provenance, read_match.provenance, given.provenance, heard.provenance]
 
 
+def _reply_errors(provenance: Sequence[dict[str, Any]]) -> list[str]:
+    """The schema failures among a candidate's LLM and VLM calls; each one failed closed."""
+    return [p["reply_error"] for p in provenance if "reply_error" in p]
+
+
 def _finish(record: dict[str, Any], models: Models, clip: Path, chunks: int, provenance: list) -> dict[str, Any]:
     grounding, ground_prov = _ground(models, record["lang"], clip, chunks, record["query"], record["answer"])
     record |= {"grounding": grounding, "llm_provenance": provenance + ground_prov}
-    if record["status"] == "candidate" and not grounding["grounded"]:
-        record |= {"status": "excluded", "reason": "not_grounded"}
+    record["reply_errors"] = _reply_errors(record["llm_provenance"])
     return record
 
 
@@ -206,10 +233,17 @@ def omniinteract_candidates(
             "source_video": f"1q1a/videos/{row.clip}.mp4",
             "source_clip": row.clip,
             "onset_s": row.onset_s,
-            "status": "candidate" if rewrite.output["standalone"] else "excluded",
-            "reason": None if rewrite.output["standalone"] else "non_standalone",
         }
-        records.append(_finish(record, models, clip, chunks, [rewrite.provenance, short.provenance]))
+        provenance = [rewrite.provenance, short.provenance]
+        if rewrite.reply_error or short.reply_error:
+            record |= {"status": "excluded", "reason": "reply_error"}
+            records.append(record | {"llm_provenance": provenance, "reply_errors": _reply_errors(provenance)})
+            continue
+        if rewrite.output["standalone"]:
+            record |= {"status": "candidate", "reason": None}
+        else:
+            record |= {"status": "excluded", "reason": "non_standalone"}
+        records.append(_finish(record, models, clip, chunks, provenance))
     _write_rows(paths.set_root / "candidates.jsonl", records)
     return records
 
@@ -222,6 +256,22 @@ def _streamarena_reports(paths: SetPaths) -> list[dict[str, Any]]:
     return reports
 
 
+def streamarena_exclusions(windows: Sequence[Sequence[int]], tags: an.Annotation) -> list[str]:
+    """Why a StreamArena candidate is excluded before grounding: its evidence windows and LLM tags."""
+    return [
+        name
+        for name, hit in (
+            ("reply_error", tags.reply_error is not None),
+            ("multi_window", len(windows) != 1),
+            ("evidence_too_long", windows[0][1] - windows[0][0] > VLM_MAX_FRAMES),
+            ("relative_time", tags.output["relative_time"]),
+            ("non_standalone", tags.output["non_standalone"]),
+            ("present_referent", tags.output["present_referent"]),
+        )
+        if hit
+    ]
+
+
 def streamarena_candidates(paths: SetPaths, models: Models) -> list[dict[str, Any]]:
     """Annotate every rule survivor of the fetched videos (``audit/<video_id>.json`` reports)."""
     rows = {(r.video_id, r.qid): r for r in sa.recall_rows(paths.source_root / "annotations")}
@@ -231,16 +281,7 @@ def streamarena_candidates(paths: SetPaths, models: Models) -> list[dict[str, An
             qid = int(entry["item_id"].rsplit("-", 1)[1])
             row = rows[(report["video_id"], qid)]
             tags = an.annotate_streamarena(models.llm, row.question, entry["answer"], row.evidence_hint)
-            reasons = [
-                name
-                for name, hit in (
-                    ("multi_window", len(entry["windows"]) != 1),
-                    ("relative_time", tags.output["relative_time"]),
-                    ("non_standalone", tags.output["non_standalone"]),
-                    ("present_referent", tags.output["present_referent"]),
-                )
-                if hit
-            ]
+            reasons = streamarena_exclusions(entry["windows"], tags)
             lo, hi = entry["windows"][0]
             record = {
                 "item_id": entry["item_id"],
@@ -261,8 +302,10 @@ def streamarena_candidates(paths: SetPaths, models: Models) -> list[dict[str, An
                 "status": "excluded" if reasons else "candidate",
                 "reason": ",".join(reasons) or None,
             }
-            if "multi_window" in reasons:
-                records.append(record | {"llm_provenance": [tags.provenance]})
+            if {"multi_window", "evidence_too_long"} & set(reasons):
+                records.append(
+                    record | {"llm_provenance": [tags.provenance], "reply_errors": _reply_errors([tags.provenance])}
+                )
                 continue
             clip = paths.out_root / entry["clips"][0]
             records.append(_finish(record, models, clip, hi - lo, [tags.provenance]))
@@ -274,41 +317,90 @@ def streamarena_candidates(paths: SetPaths, models: Models) -> list[dict[str, An
 
 
 def pick(candidates: Sequence[dict[str, Any]], *, n: int, per_stratum: dict[str, int] | None = None) -> list[dict]:
-    """``n`` grounded candidates in candidate order; with ``per_stratum``, that many per stratum, modalities spread.
+    """``n`` candidates, grounded ones first; with ``per_stratum``, that many per stratum, modalities spread.
 
-    Guessable answers are left to the model's own blind control (decision 2026-11-26).
+    Grounding is advisory (decision 2026-11-26): the G=0 control on the model decides validity, so
+    ungrounded candidates fill a quota once the grounded ones run out. Guessable answers are left to
+    the model's own blind control.
     """
-    grounded = [c for c in candidates if c["status"] == "candidate"]
+    eligible = [c for c in candidates if c["status"] == "candidate"]
+    eligible.sort(key=lambda c: not c["grounding"]["grounded"])
     if per_stratum is None:
-        return grounded[:n]
+        return eligible[:n]
     picked = []
     for stratum, count in per_stratum.items():
-        pool = sorted((c for c in grounded if c["stratum"] == stratum), key=lambda c: c["item_id"])
+        pool = sorted(
+            (c for c in eligible if c["stratum"] == stratum),
+            key=lambda c: (not c["grounding"]["grounded"], c["item_id"]),
+        )
         chosen: list[dict] = []
         while len(chosen) < count and pool:
             seen = {c["modality_declared"] for c in chosen}
-            fresh = [c for c in pool if c["modality_declared"] not in seen]
-            nxt = (fresh or pool)[0]
+            tier = [c for c in pool if c["grounding"]["grounded"] == pool[0]["grounding"]["grounded"]]
+            fresh = [c for c in tier if c["modality_declared"] not in seen]
+            nxt = (fresh or tier)[0]
             chosen.append(nxt)
             pool.remove(nxt)
         picked += chosen
     return picked
 
 
+def speech_scannable(answer: str) -> bool:
+    """Whether an ASR keyword scan for ``answer`` means anything (Euan, 2026-11-26).
+
+    A key of one character, or a number of at most two digits, occurs in almost any speech
+    (是, 一个 -> 1), so such answers get the VLM frame check only.
+    """
+    keys = answer_keys(answer)
+    return bool(keys) and not any(
+        len(key) <= 1 or (key.replace(" ", "").isdigit() and len(key.replace(" ", "")) <= 2) for key in keys
+    )
+
+
+def _window_leak(models: Models, frames: Sequence[bytes], start_s: int, query: str, answer: str) -> dict[str, Any]:
+    """Whether one filler window lets the VLM answer the query unprompted (Euan, 2026-11-26).
+
+    The VLM is not shown the answer: shown it, it restated the answer as an observation. A window
+    leaks when the VLM says the frames answer the question and the LLM judges its answer a match;
+    a best guess that happens to match (a colour, 是) is not a leak. A malformed reply leaks.
+    """
+    read = an.visual_read(models.vlm, frames, query)
+    record: dict[str, Any] = {"window_s": start_s, "read": read.output, "match": None, "reply_errors": []}
+    if read.reply_error:
+        return record | {"leaks": True, "reply_errors": [read.reply_error]}
+    if not read.output["answerable"]:
+        return record | {"leaks": False}
+    match = an.answers_match(models.llm, query, answer, str(read.output["answer"]), fallback=True)
+    errors = [match.reply_error] if match.reply_error else []
+    return record | {"match": match.output["match"], "leaks": bool(match.output["match"]), "reply_errors": errors}
+
+
 def _leak_hits(
-    models: Models, clip: Path, chunks: int, query: str, answer: str, lang: str, asr_cache: Path
+    models: Models,
+    clip: Path,
+    chunks: int,
+    query: str,
+    answer: str,
+    lang: str,
+    asr_cache: Path,
+    *,
+    scan_speech: bool,
 ) -> dict[str, Any]:
-    """VLM leakage over ``LEAKAGE_WINDOW_FRAMES``-frame windows, plus an ASR keyword scan of the clip's speech."""
+    """Answer-free VLM leakage over ``LEAKAGE_WINDOW_FRAMES``-frame windows, plus (``scan_speech``) an ASR keyword scan.
+
+    Query clips are not scanned for speech: their backdrop is muted, so the only speech is the query
+    itself, which may contain the answer key (是 in a yes/no question).
+    """
     frames = an.clip_frames(clip, chunks)
     windows = range(0, len(frames), LEAKAGE_WINDOW_FRAMES)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        replies = list(
-            pool.map(
-                lambda s: an.leakage(models.vlm, frames[s : s + LEAKAGE_WINDOW_FRAMES], s, query, answer).output,
-                windows,
-            )
+        checks = list(
+            pool.map(lambda s: _window_leak(models, frames[s : s + LEAKAGE_WINDOW_FRAMES], s, query, answer), windows)
         )
-    visual = [r for r in replies if r["shows_answer"]]
+    visual = [c for c in checks if c["leaks"]]
+    reply_errors = [e for c in checks for e in c["reply_errors"]]
+    if not scan_speech:
+        return {"visual": visual, "spoken": None, "leaks": bool(visual), "reply_errors": reply_errors}
     key = hashlib.sha256(f"{lang}\0{clip.stat().st_size}\0{clip}".encode()).hexdigest()[:16]
     cached = asr_cache / f"{key}.json"
     if cached.exists():
@@ -318,7 +410,7 @@ def _leak_hits(
         asr_cache.mkdir(parents=True, exist_ok=True)
         cached.write_text(json.dumps({"clip": str(clip), "lang": lang, "text": transcript}, ensure_ascii=False))
     spoken = carries_key(transcript, answer_keys(answer))
-    return {"visual": visual, "spoken": spoken, "leaks": bool(visual) or spoken}
+    return {"visual": visual, "spoken": spoken, "leaks": bool(visual) or spoken, "reply_errors": reply_errors}
 
 
 def _omniinteract_backdrops(data_root: Path) -> list[Path]:
@@ -370,17 +462,21 @@ def omniinteract_filler(paths: SetPaths, data_root: Path, item_clips: set[str], 
 
 
 def streamarena_filler(paths: SetPaths) -> list[FillerClip]:
-    """Every materialised filler clip of the fetched videos, labelled with its video's ``L1``, language and stratum."""
+    """Every materialised filler clip of the fetched videos, labelled with its video's ``L1``, language and stratum.
+
+    A clip cut at the end of its source video can decode one frame short; it plays only the frames it has.
+    """
     meta = {row["video_id"]: row for row in _read_rows(paths.source_root / "annotations" / "video_meta.jsonl")}
     pool = []
     for report in _streamarena_reports(paths):
         video = meta[report["video_id"]]
         for entry in report["filler"]:
+            frames = materialise.probe_clip(paths.out_root / entry["path"]).video_frames
             pool.append(
                 FillerClip(
                     filler_id=Path(entry["path"]).stem,
                     path=entry["path"],
-                    chunks=int(entry["chunks"]),
+                    chunks=min(int(entry["chunks"]), frames),
                     source="streamarena",
                     domain=str(video["L1"]),
                     provenance={
@@ -424,7 +520,11 @@ def build_items(
     if paths.source == "omniinteract":
         assert data_root is not None
         filler = omniinteract_filler(paths, data_root, {c["source_clip"] for c in candidates})
-        backdrops = [(path, BACKDROP_START_S, None) for path in _omniinteract_backdrops(data_root)]
+        backdrops = [
+            (path, offset_s, None)
+            for offset_s in OMNIINTERACT_BACKDROP_OFFSETS_S
+            for path in _omniinteract_backdrops(data_root)
+        ]
     else:
         filler = streamarena_filler(paths)
         backdrops = []
@@ -448,13 +548,13 @@ def build_items(
         else:
             options = backdrops
         for backdrop, start_s, filler_id in options:
-            key = filler_id or str(backdrop)
+            key = filler_id or f"{backdrop}@{start_s}"
             if key in used_backdrops:
                 continue
             query_path, query = _query_clip(paths, candidate["item_id"], Path(spoken.wav), backdrop, start_s)
             check = _leak_hits(
                 models, query_path, query.chunks, candidate["query"], candidate["answer"], candidate["lang"],
-                paths.cache("asr"),
+                paths.cache("asr"), scan_speech=False,
             )  # fmt: skip
             backdrop_rows.append({"item_id": candidate["item_id"], "backdrop": key, **check})
             if not check["leaks"]:
@@ -543,7 +643,7 @@ def build_plans(
                 clip = by_path[clip_path]
                 check = _leak_hits(
                     models, paths.out_root / clip.path, clip.chunks, item.query_text, item.answer, item.lang,
-                    paths.cache("asr"),
+                    paths.cache("asr"), scan_speech=speech_scannable(item.answer),
                 )  # fmt: skip
                 leakage_rows.append({"item_id": item.item_id, "filler_id": clip.filler_id, **check})
                 checked.add(clip_path)
@@ -553,7 +653,8 @@ def build_plans(
                 break
             item = replace(item, filler_exclude=sorted({*item.filler_exclude, *new_hits}))
         else:
-            raise ValueError(f"{item.item_id}: leakage hits did not settle in {MAX_LEAKAGE_ROUNDS} rounds")
+            item = replace(item, leakage_unsettled=True)
+            plans = item_plans(paths, item, item_pool(item, filler, exclude=set()))
         done_items.append(item)
         all_plans += plans
     ids = [p.plan_id for p in all_plans]

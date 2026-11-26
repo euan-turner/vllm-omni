@@ -12,9 +12,21 @@ from pathlib import Path
 
 import pytest
 
+from benchmarks.av_fd_longmem import annotate as an
 from benchmarks.av_fd_longmem import llm
 from benchmarks.av_fd_longmem.annotate import reference_answer
-from benchmarks.av_fd_longmem.build import RETENTION_LAGS, SetPaths, item_plans, item_pool, pick
+from benchmarks.av_fd_longmem.build import (
+    RETENTION_LAGS,
+    VLM_MAX_FRAMES,
+    SetPaths,
+    _window_leak,
+    item_plans,
+    item_pool,
+    pick,
+    speech_scannable,
+    streamarena_exclusions,
+    transcript_quote_cer,
+)
 from benchmarks.av_fd_longmem.evaluate import _items
 from benchmarks.av_fd_longmem.planner import PlannedProbe, ablation_variant, blind_variant, plan_chained
 from benchmarks.av_fd_longmem.schema import ClipRef, FillerClip, Item, ItemClips, QueryClip, write_jsonl
@@ -234,17 +246,91 @@ def test_cached_chat_key_changes_with_revision_prompt_version_and_images(
     assert len(keys) == 4
 
 
-def test_cached_chat_rejects_a_reply_cut_at_max_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cached_chat_fails_a_reply_cut_at_max_tokens_like_a_malformed_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(llm.httpx, "post", _FakeServer('{"answer": "xxxx', finish_reason="length").post)
     chat = llm.CachedChat(llm.ChatModel("http://x", "m", "rev"), tmp_path)
 
     with pytest.raises(ValueError, match="max_tokens"):
         chat.ask(PROMPT, "q")
-    assert not list(tmp_path.iterdir())
+    fallback = {"answer": "", "ok": False, "kind": "a", "frame_s": -1}
+    result = chat.ask(PROMPT, "q", fallback=fallback)
+    assert result.output == fallback and "max_tokens" in result.reply_error
 
 
-def _candidate(item_id: str, stratum: str, modality: str, *, status: str = "candidate") -> dict:
-    return {"item_id": item_id, "stratum": stratum, "modality_declared": modality, "status": status}
+def test_cached_chat_returns_the_fallback_for_a_reply_without_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _FakeServer("false")
+    monkeypatch.setattr(llm.httpx, "post", server.post)
+    chat = llm.CachedChat(llm.ChatModel("http://x", "m", "rev"), tmp_path)
+    fallback = {"answer": "", "ok": False, "kind": "a", "frame_s": -1}
+
+    first = chat.ask(PROMPT, "q", fallback=fallback)
+    second = chat.ask(PROMPT, "q", fallback=fallback)
+
+    assert len(server.calls) == 1
+    assert first.output == second.output == fallback
+    assert (first.cached, second.cached) == (False, True)
+    assert first.reply_error == second.reply_error and "no JSON object" in first.reply_error
+    assert first.provenance()["reply_error"] == first.reply_error
+    record = json.loads((tmp_path / f"{first.key}.json").read_text())
+    assert record["raw"] == "false" and "output" not in record
+
+
+def test_cached_chat_without_a_fallback_raises_on_a_bad_reply_even_from_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm.httpx, "post", _FakeServer("false").post)
+    chat = llm.CachedChat(llm.ChatModel("http://x", "m", "rev"), tmp_path)
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="no JSON object"):
+            chat.ask(PROMPT, "q")
+
+
+def test_annotations_fail_closed_on_a_bad_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm.httpx, "post", _FakeServer("人类").post)
+    chat = llm.CachedChat(llm.ChatModel("http://x", "m", "rev"), tmp_path)
+    frames = [b"\xff\xd8jpeg"]
+
+    assert an.visual_read(chat, frames, "q").output["answerable"] is False
+    assert an.ground_audio(chat, "t", "q", "a").output["stated"] is False
+    assert an.answers_match(chat, "q", "a", "b", fallback=False).output["match"] is False
+    assert an.rewrite_omniinteract(chat, "q", "a").reply_error
+    with pytest.raises(ValueError, match="no JSON object"):
+        an.answers_match(chat, "q", "a", "b")
+
+
+_TAGS = {"relative_time": False, "non_standalone": False, "present_referent": False, "modality": "av"}
+
+
+@pytest.mark.parametrize(
+    ("windows", "tags", "reply_error", "expected"),
+    [
+        ([[0, 15]], _TAGS, None, []),
+        ([[0, VLM_MAX_FRAMES]], _TAGS, None, []),
+        ([[198, 198 + VLM_MAX_FRAMES + 4]], _TAGS, None, ["evidence_too_long"]),
+        ([[0, 15], [40, 50]], _TAGS, None, ["multi_window"]),
+        ([[0, 15]], _TAGS | {"relative_time": True}, None, ["relative_time"]),
+        ([[0, 15]], _TAGS, "annotate_streamarena: no JSON object", ["reply_error"]),
+    ],
+)
+def test_streamarena_exclusions(windows: list, tags: dict, reply_error: str | None, expected: list) -> None:
+    annotation = an.Annotation(output=tags, provenance={}, reply_error=reply_error)
+
+    assert streamarena_exclusions(windows, annotation) == expected
+
+
+def _candidate(item_id: str, stratum: str, modality: str, *, status: str = "candidate", grounded: bool = True) -> dict:
+    return {
+        "item_id": item_id,
+        "stratum": stratum,
+        "modality_declared": modality,
+        "status": status,
+        "grounding": {"grounded": grounded},
+    }
 
 
 def test_pick_skips_excluded_candidates_and_keeps_candidate_order() -> None:
@@ -274,6 +360,30 @@ def test_pick_per_stratum_keeps_mixed_language_videos_apart_and_spreads_modaliti
     picked = [c["item_id"] for c in pick(candidates, n=7, per_stratum={"en": 2, "zh+en": 1, "zh": 3})]
 
     assert picked == ["e1", "e3", "m1", "z1", "z3", "z4"]
+
+
+def test_pick_takes_grounded_candidates_first_then_fills_with_ungrounded_ones() -> None:
+    candidates = [
+        _candidate("a", "zh", "visual", grounded=False),
+        _candidate("b", "zh", "visual"),
+        _candidate("c", "zh", "visual", grounded=False),
+        _candidate("d", "zh", "visual"),
+    ]
+
+    assert [c["item_id"] for c in pick(candidates, n=3)] == ["b", "d", "a"]
+
+
+def test_pick_spreads_modalities_only_within_the_grounded_tier() -> None:
+    candidates = [
+        _candidate("e1", "en", "visual"),
+        _candidate("e2", "en", "visual"),
+        _candidate("e3", "en", "audio", grounded=False),
+        _candidate("e4", "en", "av", grounded=False),
+    ]
+
+    picked = [c["item_id"] for c in pick(candidates, n=3, per_stratum={"en": 3})]
+
+    assert picked == ["e1", "e2", "e3"]
 
 
 def test_streamarena_pool_is_same_stratum_other_domain_and_honours_exclusions() -> None:
@@ -323,3 +433,105 @@ def test_items_reads_item_sets_and_rejects_duplicate_ids(tmp_path: Path) -> None
     write_jsonl(tmp_path / "streamarena" / "sets" / "m3" / "items.jsonl", [_item("pilot")])
     with pytest.raises(ValueError, match="defined twice"):
         _items(tmp_path)
+
+
+def test_transcript_quote_cer_accepts_near_miss_asr_but_not_invented_quotes() -> None:
+    transcript = "Our first topic for today is going to be creating tables, so open the exercise file."
+
+    assert transcript_quote_cer("creating tables", transcript) == 0.0
+    assert transcript_quote_cer("creating a tables", transcript) <= 0.3
+    assert transcript_quote_cer("Szcznyck", transcript) > 0.3
+    assert transcript_quote_cer("", transcript) is None
+    assert transcript_quote_cer("六", "一共有九个") == 1.0
+
+
+@pytest.mark.parametrize(
+    ("answer", "scannable"),
+    [("1", False), ("28 yuan", False), ("是", False), ("猫", False), ("2楼", False), ("165Hz", True),
+     ("小米", True), ("$572.02", True), ("粉色（pink）", True), ("Szcznyck", True)],
+)  # fmt: skip
+def test_speech_scannable_skips_keys_that_occur_in_any_speech(answer: str, scannable: bool) -> None:
+    assert speech_scannable(answer) is scannable
+
+
+class _ScriptedChat:
+    """A chat client whose replies are fixed per prompt id."""
+
+    def __init__(self, replies: dict[str, dict | None]) -> None:
+        self.replies = replies
+        self.asked: list[str] = []
+
+    def ask(self, prompt: llm.Prompt, content, *, fallback=None) -> llm.ChatResult:
+        self.asked.append(prompt.prompt_id)
+        output = self.replies[prompt.prompt_id]
+        error = None if output is not None else f"{prompt.prompt_id}: no JSON object"
+        return llm.ChatResult(
+            output=output if output is not None else dict(fallback),
+            key="k", model="m", revision="r", prompt_id=prompt.prompt_id, prompt_version=1, cached=True,
+            reply_error=error,
+        )  # fmt: skip
+
+
+def _models(read: dict | None, match: bool | None = None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        vlm=_ScriptedChat({"visual_read": read}), llm=_ScriptedChat({"answer_match": {"match": match}})
+    )
+
+
+@pytest.mark.parametrize(
+    ("read", "match", "leaks", "llm_asked"),
+    [
+        ({"observation": "o", "answer": "黄色", "answerable": True}, True, True, True),
+        ({"observation": "o", "answer": "红色", "answerable": True}, False, False, True),
+        ({"observation": "o", "answer": "黄色", "answerable": False}, None, False, False),
+        (None, None, True, False),
+    ],
+)
+def test_window_leak_needs_an_answerable_matching_unprompted_read(
+    read: dict | None, match: bool | None, leaks: bool, llm_asked: bool
+) -> None:
+    models = _models(read, match)
+
+    check = _window_leak(models, [b"jpeg"], 30, "之前看到的那个M标志是什么颜色？", "黄色")
+
+    assert check["leaks"] is leaks
+    assert check["window_s"] == 30
+    assert bool(models.llm.asked) is llm_asked
+
+
+def test_build_plans_keeps_and_flags_an_item_whose_leakage_never_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    monkeypatch.setattr(
+        build, "_leak_hits", lambda *a, **k: {"visual": [{}], "spoken": None, "leaks": True, "reply_errors": []}
+    )
+    paths = SetPaths(out_root=tmp_path, source="omniinteract", set_name="t")
+    filler = _filler(200, chunks=60)
+
+    items, plans = build.build_plans(paths, [_item("x")], filler, models=None)
+
+    assert items[0].leakage_unsettled is True
+    assert items[0].filler_exclude
+    played = {s.clip for p in plans for s in p.segments if s.role == "filler"}
+    excluded = {f.path for f in filler if f.filler_id in items[0].filler_exclude}
+    assert not played & excluded
+
+
+def test_cached_chat_reads_a_known_bare_reply_as_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeServer("false")
+    monkeypatch.setattr(llm.httpx, "post", server.post)
+    meaning = {"answer": "", "ok": False, "kind": "a", "frame_s": -1}
+    prompt = llm.Prompt(prompt_id="p", version=1, system="s", schema=SCHEMA, bare_replies={"false": meaning})
+    chat = llm.CachedChat(llm.ChatModel("http://x", "m", "rev"), tmp_path)
+
+    fresh = chat.ask(prompt, "q")
+    cached = chat.ask(prompt, "q")
+
+    assert fresh.output == cached.output == meaning
+    assert fresh.reply_error is None and fresh.provenance()["bare_reply"] == "false"
+    assert cached.cached and len(server.calls) == 1
+    assert chat.ask(PROMPT, "q", fallback=meaning).reply_error  # same cache key, prompt without the table
