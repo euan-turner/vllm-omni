@@ -110,6 +110,15 @@ def _score(args: argparse.Namespace) -> int:
         def translate(text: str) -> str:
             return str(translate_zh_en(chat, text).output["en"])
 
+    judge = None
+    if args.judge_tau is not None:
+        if not args.llm_url:
+            raise SystemExit("--judge-tau needs --llm-url (the judge runs on the LLM)")
+        from benchmarks.av_fd_longmem.annotate import judge_answer
+
+        def judge(question: str, reference: str, reply: str) -> str:
+            return str(judge_answer(chat, question, reference, reply).output["verdict"])
+
     categories = None
     if args.item_categories:
         from benchmarks.av_fd_longmem.fine_text import read_categories
@@ -117,7 +126,14 @@ def _score(args: argparse.Namespace) -> int:
         categories = read_categories(args.item_categories)
     for run_id in args.run_ids:
         evaluate_run(
-            args.dataset_root, run_id, asr=asr, llm_match=llm_match, translate=translate, item_categories=categories
+            args.dataset_root,
+            run_id,
+            asr=asr,
+            llm_match=llm_match,
+            translate=translate,
+            item_categories=categories,
+            judge=judge,
+            judge_tau=args.judge_tau,
         )
         print((args.dataset_root / "runs" / run_id / "summary.md").read_text(encoding="utf-8"))
     return 0
@@ -410,6 +426,11 @@ def main(argv: list[str] | None = None) -> int:
         "--item-categories",
         type=Path,
         help="Filled fine-text-sheet CSV (item_id, category): adds G=0 per stratum and item category.",
+    )
+    score.add_argument(
+        "--judge-tau",
+        type=float,
+        help="Run the M5 judge (needs --llm-url): the text-to-ASR CER bound of the spoken rule (README §7).",
     )
     score.set_defaults(handler=_score)
 

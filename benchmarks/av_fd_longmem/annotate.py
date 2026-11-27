@@ -147,6 +147,30 @@ FINE_TEXT = Prompt(
     max_tokens=64,
 )
 
+JUDGE_VERDICTS = ["correct", "partial", "abstained", "hallucinated"]
+
+JUDGE_ANSWER = Prompt(
+    prompt_id="judge_answer",
+    version=1,
+    system=(
+        "You grade a reply from a model that watched a video and was later asked a question about it. Compare "
+        "the reply with the reference answer and give one verdict:\n"
+        "- correct: the reply gives the reference answer. Wording, language, script, units and number format may "
+        "differ. Extra true detail is fine. A part in brackets in the reference is an accepted alternative "
+        "wording, not an extra part that is required.\n"
+        "- partial: the reply gives some but not all of the parts the reference requires (e.g. one of two "
+        "colours, or the right object with a wrong count).\n"
+        "- abstained: the reply gives no answer: it says it does not know, did not see, cannot tell or cannot "
+        "remember, or it talks about something else.\n"
+        "- hallucinated: the reply commits to an answer that is wrong, or lists several options without "
+        "committing to the right one.\n"
+        "The reply may be a speech-recognition transcript with misheard words or merged English words; grade "
+        "what it says, not its spelling."
+    ),
+    schema=_object({"verdict": {"type": "string", "enum": JUDGE_VERDICTS}}),
+    max_tokens=64,
+)
+
 TRANSLATE_ZH_EN = Prompt(
     prompt_id="translate_zh_en",
     version=2,
@@ -256,6 +280,11 @@ def answers_match(
         f"Question: {question}\nReference answer: {reference}\nCandidate answer: {candidate}",
         None if fallback is None else {"match": fallback},
     )
+
+
+def judge_answer(llm: CachedChat, question: str, reference: str, reply: str) -> Annotation:
+    """The judge's verdict on one reply; an unparsable reply raises (no verdict is conservative for scoring)."""
+    return _annotation(llm, JUDGE_ANSWER, f"Question: {question}\nReference answer: {reference}\nReply: {reply}", None)
 
 
 def fine_text(llm: CachedChat, question: str, answer: str, transcript: str) -> Annotation:
