@@ -577,6 +577,8 @@ Taken by Euan after the M3 smoke. Each one gives the data it rests on.
 | OmniInteract | {0, 60, 120, 300, 900, 3600} | G=60 |
 | StreamArena | {0, 30, 120, 300, 900, 3600} | G=30 |
 
+G=3600 was dropped from the M6 first pass (§7).
+
 **Why.**
 
 - A single-probe session is a 30-chunk filler prefix, then E evidence chunks,
@@ -773,6 +775,42 @@ channels.
 The listening verdicts are kept as a record for M5 calibration
 (`labels/m4-listening.csv`, `labels/m4-listening-2.csv`). They do not feed
 into `score`.
+
+### 7. M6 baseline and M5 judge design (Euan, 2026-11-27, after an rse-reviewer critique)
+
+M6 baseline sweep:
+
+- **Arm:** the basic window only (plan Q5 option A). Memory-method arms wait for plan Q1.
+- **Grid:** OmniInteract {0, 60, 120, 300, 900}, StreamArena {0, 30, 120, 300, 900}, over the 51
+  valid M4 items. G=3600 is dropped; it was 65% of the stream time.
+- **G=0 is its own basic-window plan** (`<set>-<item>-basic-g0`). The M4 G=0 control ran under the
+  context-60 window, so it decides validity only and is not a point on a basic-mode curve.
+- **Runs at 1 fps now.** The 2 fps decision comes next week; if 2 fps is adopted, this sweep is the
+  1 fps reference.
+- **Plans are pinned.** Each session records its plan's sha256 and `score` refuses a plan file that
+  changed since. `grid-plans` refuses to overwrite a plan that any session ran.
+- **Leakage is re-checked** on every filler clip the grid plays, against the current answer (two
+  valid items had answers fixed after their M4 check). A new hit on a clip that an item's controls
+  played stops the build, rather than leaving the controls out of step with their check.
+
+M5 judge (to build; calibrated after the M6 runs, not before as §4 first said):
+
+- **Spoken verdict by a fixed rule.** The judge scores the ASR and the text in separate calls.
+  Spoken = correct if the ASR verdict is correct, or if the text verdict is correct and the
+  text-to-ASR error rate is at most τ (tuned on dev). Cases outside the rule go to listening. Both
+  channel verdicts are kept.
+- **Classes:** correct, partial, abstained, hallucinated; `silent` stays mechanical. `partial`
+  means a required part of the reference is missing; bracketed alternatives are not parts.
+  `evidence_cited` (plan §4) is dropped. N=1 at temperature 0.
+- **Curves:** the spoken curve is primary, with the text curve reported alongside.
+- **Calibration:** human labels only.
+    - Dev: the 34 M4 listening verdicts plus about 100 M4 sessions; the prompt and τ are tuned here.
+    - The prompt is then frozen (hashed).
+    - Test: about 100 M6 baseline sessions, sampled with a fixed seed, stratified by source × residency,
+    labelled in a viewer that hides the judge verdict, plan kind and G.
+    - Pass: collapsed (correct vs not) κ ≥ 0.7 on test. If it fails, test becomes dev and about 30
+    reserve labels re-test.
+    - Also reported: the 4-class confusion, and judge-minus-human accuracy per residency class.
 
 ## M4 build (2026-11-26)
 
@@ -976,6 +1014,19 @@ from the text.
 `oi-1q1a-0025-2` ("was the painting splashed-ink?") was moved to
 `invalid_question`. The model described the painting well but could not name
 the technique.
+
+## M6 baseline sweep (2026-11-27)
+
+GPU 0 runs the LLM, GPU 1 the VLM at `--gpu-memory-utilization 0.65` with ASR beside it.
+
+```bash
+for src in omniinteract streamarena; do
+  python -m benchmarks.av_fd_longmem grid-plans --set m4 --source $src \
+    --items ~/Documents/datasets/av_fd_longmem/labels/m4-valid-items.txt --asr-device cuda:1
+done
+```
+
+Then serve MiniCPM-o on both GPUs as in the pilot and run the `*-basic-g*` plans, one run per GPU.
 
 ## Output layout
 

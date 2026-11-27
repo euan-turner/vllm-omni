@@ -27,8 +27,10 @@ Stages, each resumable (LLM/VLM calls are cached, clips are cut deterministicall
    and keyed by item id, so a reused id would overwrite the other set's clips.
 3. ``build_plans``: per item, a G=0 control, its blind control and both modality
    ablations (context window, 60 units), and single-probe retention plans
-   (basic window). Every filler clip an item's plans play is checked for leakage
-   by the VLM (frames) and by an ASR keyword scan (speech). A hit adds the clip
+   (basic window, ``<set>-<item>-basic-g<lag>``). ``build_grid_plans`` adds only the
+   retention plans to a set whose controls already ran (see its docstring). Every
+   filler clip an item's plans play is checked for leakage by the VLM (frames) and
+   by an ASR keyword scan (speech). A hit adds the clip
    to the item's ``filler_exclude`` and all of that item's plans are rebuilt, so
    filler stays nested across lags. An item still hitting new filler after
    ``MAX_LEAKAGE_ROUNDS`` keeps its plans and is flagged ``leakage_unsettled``: its
@@ -77,6 +79,7 @@ from benchmarks.av_fd_longmem.schema import (
     ItemClips,
     QueryClip,
     SessionPlan,
+    read_json,
     read_jsonl,
     write_json,
     write_jsonl,
@@ -89,8 +92,10 @@ from benchmarks.av_fd_longmem.tts import synthesise
 ANSWER_TAIL_CHUNKS = 30
 CONTROL_CONDITION = {"window_mode": "context", "context_max_units": 60, "temperature": 0.0}
 RETENTION_CONDITION = {"window_mode": "basic", "temperature": 0.0}
-#: Retention lags per source (Euan, 2026-11-25): SA evidence is ~15 chunks, so G=60 would be partly evicted.
-RETENTION_LAGS = {"omniinteract": (60, 300), "streamarena": (30, 300)}
+#: First-pass retention grid per source (README Decisions §1; 3600 dropped, Euan 2026-11-27). SA evidence is
+#: ~15 chunks, so G=60 would be partly evicted. G=0 is a basic-window plan of its own: the context-60 G=0
+#: control decides validity only.
+RETENTION_LAGS = {"omniinteract": (0, 60, 120, 300, 900), "streamarena": (0, 30, 120, 300, 900)}
 LEAKAGE_WINDOW_FRAMES = 30
 #: Highest substring CER at which the LLM's audio quote counts as found in the evidence transcript.
 QUOTE_MAX_CER = 0.3
@@ -635,6 +640,18 @@ def build_items(
 # --- stage 3: plans ------------------------------------------------------------------------------------------
 
 
+def retention_plans(paths: SetPaths, item: Item, pool: Sequence[FillerClip]) -> list[SessionPlan]:
+    """Single-probe basic-window plans at ``RETENTION_LAGS``, all on one filler order (nested across lags)."""
+    prefix = f"{paths.set_name}-{item.item_id}"
+    return [
+        replace(
+            plan_chained(f"{prefix}-basic-g{lag}", [PlannedProbe(item, lag)], pool, condition=RETENTION_CONDITION),
+            kind="single",
+        )
+        for lag in RETENTION_LAGS[item.source]
+    ]
+
+
 def item_plans(paths: SetPaths, item: Item, pool: Sequence[FillerClip]) -> list[SessionPlan]:
     """G=0 control, blind control, audio/video ablations and the retention plans of one item, on one filler order."""
     prefix = f"{paths.set_name}-{item.item_id}"
@@ -646,10 +663,23 @@ def item_plans(paths: SetPaths, item: Item, pool: Sequence[FillerClip]) -> list[
         ablation_variant(control, mode="audio", plan_id=f"{prefix}-ablate-audio"),
         ablation_variant(control, mode="video", plan_id=f"{prefix}-ablate-video"),
     ]
-    for lag in RETENTION_LAGS[item.source]:
-        plan = plan_chained(f"{prefix}-g{lag}", [PlannedProbe(item, lag)], pool, condition=RETENTION_CONDITION)
-        plans.append(replace(plan, kind="single"))
-    return plans
+    return plans + retention_plans(paths, item, pool)
+
+
+def _check_filler(
+    paths: SetPaths, models: Models, item: Item, clips: Sequence[FillerClip]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Leakage rows for ``clips`` against the item's current query and answer, and the filler ids that leak."""
+    rows, hits = [], []
+    for clip in clips:
+        check = _leak_hits(
+            models, paths.out_root / clip.path, clip.chunks, item.query_text, item.answer, item.lang,
+            paths.cache("asr"), scan_speech=speech_scannable(item.answer),
+        )  # fmt: skip
+        rows.append({"item_id": item.item_id, "filler_id": clip.filler_id, **check})
+        if check["leaks"]:
+            hits.append(clip.filler_id)
+    return rows, hits
 
 
 def build_plans(
@@ -664,17 +694,9 @@ def build_plans(
         for _round in range(MAX_LEAKAGE_ROUNDS):
             plans = item_plans(paths, item, item_pool(item, filler, exclude=set()))
             played = {s.clip for p in plans for s in p.segments if s.role == "filler"}
-            new_hits = []
-            for clip_path in sorted(played - checked):
-                clip = by_path[clip_path]
-                check = _leak_hits(
-                    models, paths.out_root / clip.path, clip.chunks, item.query_text, item.answer, item.lang,
-                    paths.cache("asr"), scan_speech=speech_scannable(item.answer),
-                )  # fmt: skip
-                leakage_rows.append({"item_id": item.item_id, "filler_id": clip.filler_id, **check})
-                checked.add(clip_path)
-                if check["leaks"]:
-                    new_hits.append(clip.filler_id)
+            rows, new_hits = _check_filler(paths, models, item, [by_path[c] for c in sorted(played - checked)])
+            leakage_rows += rows
+            checked |= played
             if not new_hits:
                 break
             item = replace(item, filler_exclude=sorted({*item.filler_exclude, *new_hits}))
@@ -691,6 +713,69 @@ def build_plans(
     write_jsonl(paths.set_root / "items.jsonl", done_items)
     _write_rows(paths.set_root / "leakage.jsonl", leakage_rows)
     return done_items, all_plans
+
+
+def build_grid_plans(
+    paths: SetPaths, item_ids: Sequence[str], filler: Sequence[FillerClip], models: Models
+) -> tuple[list[Item], list[SessionPlan]]:
+    """Leakage-checked retention plans (``RETENTION_LAGS``) for ``item_ids`` of a set whose controls already ran.
+
+    The controls are not rebuilt. Every filler clip the retention plans play is checked against the
+    item's current query and answer, including clips checked before (an answer may have been fixed
+    since; the VLM reads are cached). Raises, before writing anything, if
+    - a new leakage hit falls on a clip the item's controls played: the controls would no longer
+      match their leakage check and must be re-run, not silently diverge;
+    - a plan id to be written was already run by any session under ``runs/``.
+
+    New hits extend the item's ``filler_exclude`` (merged into ``items.jsonl``; other items untouched,
+    and ``provenance["grid_filler_exclude"]`` lists what this stage added). Leakage rows go to
+    ``leakage-grid.jsonl``, leaving the set's ``leakage.jsonl`` as it was. An item still hitting new
+    filler after ``MAX_LEAKAGE_ROUNDS`` is flagged ``leakage_unsettled``, as in ``build_plans``.
+    """
+    all_items = list(read_jsonl(paths.set_root / "items.jsonl", Item))
+    by_id = {item.item_id: item for item in all_items}
+    by_path = {f.path: f for f in filler}
+    leakage_rows: list[dict[str, Any]] = []
+    done: dict[str, Item] = {}
+    all_plans: list[SessionPlan] = []
+    for item_id in item_ids:
+        item = by_id[item_id]
+        prefix = f"{paths.set_name}-{item_id}"
+        control_clips = {
+            segment.clip
+            for suffix in ("g0", "blind", "ablate-audio", "ablate-video")
+            for segment in read_json(paths.plans_root / f"{prefix}-{suffix}.json", SessionPlan).segments
+            if segment.role == "filler"
+        }
+        checked: set[str] = set()
+        added: list[str] = []
+        for _round in range(MAX_LEAKAGE_ROUNDS):
+            plans = retention_plans(paths, item, item_pool(item, filler, exclude=set()))
+            played = {s.clip for p in plans for s in p.segments if s.role == "filler"}
+            rows, new_hits = _check_filler(paths, models, item, [by_path[c] for c in sorted(played - checked)])
+            leakage_rows += rows
+            checked |= played
+            on_controls = sorted(by_path[c].filler_id for c in control_clips if by_path[c].filler_id in new_hits)
+            if on_controls:
+                raise ValueError(f"{item_id}: new leakage on filler its controls played ({on_controls}); re-run them")
+            if not new_hits:
+                break
+            added += new_hits
+            item = replace(item, filler_exclude=sorted({*item.filler_exclude, *new_hits}))
+        else:
+            item = replace(item, leakage_unsettled=True)
+            plans = retention_plans(paths, item, item_pool(item, filler, exclude=set()))
+        done[item_id] = replace(item, provenance=item.provenance | {"grid_filler_exclude": sorted(added)})
+        all_plans += plans
+    run = {d.name for d in paths.out_root.glob("runs/*/sessions/*") if d.is_dir()}
+    already_run = sorted(p.plan_id for p in all_plans if p.plan_id in run)
+    if already_run:
+        raise ValueError(f"refusing to overwrite plans that sessions already ran: {already_run}")
+    for plan in all_plans:
+        write_json(paths.plans_root / f"{plan.plan_id}.json", plan)
+    write_jsonl(paths.set_root / "items.jsonl", [done.get(item.item_id, item) for item in all_items])
+    _write_rows(paths.set_root / "leakage-grid.jsonl", leakage_rows)
+    return list(done.values()), all_plans
 
 
 def load_set(paths: SetPaths) -> tuple[list[Item], list[FillerClip]]:

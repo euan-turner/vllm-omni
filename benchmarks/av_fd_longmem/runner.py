@@ -20,6 +20,7 @@ External dependencies: a running vLLM-Omni duplex server with
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import shutil
 import subprocess
@@ -115,7 +116,11 @@ def git_revision(repo: Path) -> dict[str, object]:
 
 
 async def run_plan(plan_path: Path, dataset_root: Path, run_dir: Path, target: ServerTarget) -> dict[str, object]:
-    """Stream one plan in real time and write its session artefacts; returns ``session.json``."""
+    """Stream one plan in real time and write its session artefacts; returns ``session.json``.
+
+    ``session.json`` pins the plan by its sha256, so scoring can refuse a plan file that changed since.
+    """
+    plan_sha256 = hashlib.sha256(plan_path.read_bytes()).hexdigest()
     plan = read_json(plan_path, SessionPlan)
     temperature = plan.condition.get("temperature")
     config = OmniInteractBenchmarkConfig(
@@ -143,6 +148,7 @@ async def run_plan(plan_path: Path, dataset_root: Path, run_dir: Path, target: S
     session = {
         "plan_id": plan.plan_id,
         "plan_path": str(plan_path.resolve()),
+        "plan_sha256": plan_sha256,
         "plan_kind": plan.kind,
         "condition": plan.condition,
         "session_id": _session_id(events),

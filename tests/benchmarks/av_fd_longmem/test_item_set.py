@@ -29,9 +29,18 @@ from benchmarks.av_fd_longmem.build import (
     streamarena_exclusions,
     transcript_quote_cer,
 )
-from benchmarks.av_fd_longmem.evaluate import _items
+from benchmarks.av_fd_longmem.evaluate import _check_plan_unchanged, _items
 from benchmarks.av_fd_longmem.planner import PlannedProbe, ablation_variant, blind_variant, plan_chained
-from benchmarks.av_fd_longmem.schema import ClipRef, FillerClip, Item, ItemClips, QueryClip, write_jsonl
+from benchmarks.av_fd_longmem.schema import (
+    ClipRef,
+    FillerClip,
+    Item,
+    ItemClips,
+    QueryClip,
+    read_jsonl,
+    write_json,
+    write_jsonl,
+)
 from benchmarks.av_fd_longmem.score import answer_keys, carries_key
 from benchmarks.av_fd_longmem.sources.streamarena import lag_neutral
 
@@ -429,12 +438,28 @@ def test_item_plans_share_one_filler_order_across_lags() -> None:
     plans = item_plans(paths, item, _filler(30, chunks=60))
 
     kinds = [plan.kind for plan in plans]
-    assert kinds == ["control_g0", "control_blind", "ablate_audio", "ablate_video", "single", "single"]
+    assert kinds == ["control_g0", "control_blind", "ablate_audio", "ablate_video"] + ["single"] * 5
     assert [plan.probes[0].gap_chunks for plan in plans[4:]] == list(RETENTION_LAGS["streamarena"])
+    assert [plan.plan_id for plan in plans[4:]] == [f"m3-x-basic-g{lag}" for lag in RETENTION_LAGS["streamarena"]]
+    assert {plan.condition["window_mode"] for plan in plans[4:]} == {"basic"}
     fillers = [[s.clip for s in plan.segments if s.role == "filler"] for plan in (plans[0], *plans[4:])]
     for shorter, longer in zip(fillers, fillers[1:]):
         assert longer[: len(shorter) - 1] == shorter[:-1]
     assert len({plan.plan_id for plan in plans}) == len(plans)
+
+
+def test_scoring_refuses_a_plan_that_changed_since_its_session_ran(tmp_path: Path) -> None:
+    import hashlib
+
+    plan = tmp_path / "p.json"
+    plan.write_text("{}")
+    session = {"plan_id": "p", "plan_sha256": hashlib.sha256(b"{}").hexdigest()}
+
+    _check_plan_unchanged(session, plan)
+    _check_plan_unchanged({"plan_id": "p"}, plan)
+    plan.write_text('{"changed": 1}')
+    with pytest.raises(ValueError, match="changed since"):
+        _check_plan_unchanged(session, plan)
 
 
 def test_items_reads_the_pilot_and_only_the_named_set(tmp_path: Path) -> None:
@@ -556,6 +581,69 @@ def test_build_plans_keeps_and_flags_an_item_whose_leakage_never_settles(
     played = {s.clip for p in plans for s in p.segments if s.role == "filler"}
     excluded = {f.path for f in filler if f.filler_id in items[0].filler_exclude}
     assert not played & excluded
+
+
+def _grid_set(tmp_path: Path) -> tuple[SetPaths, list[FillerClip], set[str]]:
+    """A set with items x and y whose controls already exist on disk; returns the clips x's controls played."""
+    paths = SetPaths(out_root=tmp_path, source="omniinteract", set_name="m4")
+    filler = _filler(200, chunks=60)
+    write_jsonl(paths.set_root / "items.jsonl", [_item("x"), _item("y")])
+    controls = item_plans(paths, _item("x"), item_pool(_item("x"), filler, exclude=set()))[:4]
+    for plan in controls:
+        write_json(paths.plans_root / f"{plan.plan_id}.json", plan)
+    return paths, filler, {s.clip for p in controls for s in p.segments if s.role == "filler"}
+
+
+def _leaks_on(build, monkeypatch: pytest.MonkeyPatch, root: Path, clips: set[str]) -> None:
+    def fake(models, clip, *args, **kwargs):
+        leaks = str(clip.relative_to(root)) in clips
+        return {"visual": [{}] if leaks else [], "spoken": None, "leaks": leaks, "reply_errors": []}
+
+    monkeypatch.setattr(build, "_leak_hits", fake)
+
+
+def test_grid_plans_add_retention_plans_and_merge_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths, filler, control_clips = _grid_set(tmp_path)
+    plans = build.retention_plans(paths, _item("x"), item_pool(_item("x"), filler, exclude=set()))
+    late = sorted({s.clip for s in plans[-1].segments if s.role == "filler"} - control_clips)[-1]
+    _leaks_on(build, monkeypatch, tmp_path, {late})
+
+    items, plans = build.build_grid_plans(paths, ["x"], filler, models=None)
+
+    assert [p.plan_id for p in plans] == [f"m4-x-basic-g{lag}" for lag in RETENTION_LAGS["omniinteract"]]
+    assert all((paths.plans_root / f"{p.plan_id}.json").exists() for p in plans)
+    assert late not in {s.clip for p in plans for s in p.segments if s.role == "filler"}
+    stored = {i.item_id: i for i in read_jsonl(paths.set_root / "items.jsonl", Item)}
+    assert set(stored) == {"x", "y"} and stored["y"] == _item("y")
+    assert stored["x"].provenance["grid_filler_exclude"] == [f.filler_id for f in filler if f.path == late]
+    assert (paths.set_root / "leakage-grid.jsonl").exists() and not (paths.set_root / "leakage.jsonl").exists()
+
+
+def test_grid_plans_refuse_a_new_leak_on_filler_the_controls_played(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths, filler, control_clips = _grid_set(tmp_path)
+    _leaks_on(build, monkeypatch, tmp_path, {sorted(control_clips)[0]})
+
+    with pytest.raises(ValueError, match="controls played"):
+        build.build_grid_plans(paths, ["x"], filler, models=None)
+    assert not list(paths.plans_root.glob("*-basic-g*.json"))
+
+
+def test_grid_plans_refuse_to_overwrite_a_plan_a_session_ran(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths, filler, _ = _grid_set(tmp_path)
+    _leaks_on(build, monkeypatch, tmp_path, set())
+    (tmp_path / "runs" / "r" / "sessions" / "m4-x-basic-g300").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="m4-x-basic-g300"):
+        build.build_grid_plans(paths, ["x"], filler, models=None)
+    assert not list(paths.plans_root.glob("*-basic-g*.json"))
 
 
 def test_cached_chat_reads_a_known_bare_reply_as_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -8,7 +8,8 @@ channels (``verdicts.jsonl``): the model's output text (``wav_transcript.json``)
 and ASR of ``output.wav`` over each answer window (Paraformer-zh for zh items,
 Whisper-large-v3 for en items). ``summary.md``
 lists one row per probe, with the plan kind. Sessions with an epoch change or a
-rejected trace are reported and skipped. A plan in ``plans/<set>/`` is scored against
+rejected trace are reported and skipped. A session whose plan file changed since it ran
+(``plan_sha256`` in ``session.json``) is an error. A plan in ``plans/<set>/`` is scored against
 the pilot items and that set's items only, since another set may define the same id
 differently.
 
@@ -32,6 +33,7 @@ External dependencies: funasr and transformers Whisper (ASR channel); zhconv.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -53,6 +55,13 @@ def _plan_path(session: dict[str, object], dataset_root: Path) -> Path:
     if len(matches) != 1:
         raise FileNotFoundError(f"plan {session['plan_id']} not found under {dataset_root / 'plans'}")
     return matches[0]
+
+
+def _check_plan_unchanged(session: dict[str, object], plan_path: Path) -> None:
+    """Raise if the plan file differs from the one the session ran; sessions from before pinning carry no hash."""
+    recorded = session.get("plan_sha256")
+    if recorded is not None and hashlib.sha256(plan_path.read_bytes()).hexdigest() != recorded:
+        raise ValueError(f"{session['plan_id']}: {plan_path} changed since the session ran")
 
 
 def _items(dataset_root: Path, set_name: str) -> dict[str, Item]:
@@ -107,6 +116,7 @@ def evaluate_run(
             )
             continue
         plan_path = _plan_path(session, dataset_root)
+        _check_plan_unchanged(session, plan_path)
         plan = read_json(plan_path, SessionPlan)
         set_name = plan_path.parent.name
         if set_name not in items_by_set:

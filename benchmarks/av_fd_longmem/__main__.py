@@ -18,6 +18,7 @@ Stages:
 - ``set-annotate``: LLM/VLM annotation of a source's candidates into an item set (needs LLM and VLM servers).
 - ``set-items``: pick an item set's items, speak their queries, cut query clips (needs TTS and VLM servers).
 - ``set-plans``: leakage-checked control, ablation and retention plans for an item set (needs a VLM server).
+- ``grid-plans``: retention plans only, for listed items of a set whose controls already ran (needs LLM and VLM).
 - ``render-preview``: one plan rendered to an mp4, exactly as streamed, for checking by eye and ear.
 
 External dependencies: see each stage's module.
@@ -119,6 +120,21 @@ def _score(args: argparse.Namespace) -> int:
             args.dataset_root, run_id, asr=asr, llm_match=llm_match, translate=translate, item_categories=categories
         )
         print((args.dataset_root / "runs" / run_id / "summary.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def _grid_plans(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.build import build_grid_plans, load_set
+
+    paths, models = _set_models(args)
+    _, filler = load_set(paths)
+    prefix = "oi-" if args.source == "omniinteract" else "sa-"
+    item_ids = [i for i in args.items.read_text(encoding="utf-8").split() if i.startswith(prefix)]
+    items, plans = build_grid_plans(paths, item_ids, filler, models)
+    for item in items:
+        unsettled = " LEAKAGE UNSETTLED" if item.leakage_unsettled else ""
+        print(f"{item.item_id}: added filler_exclude={item.provenance['grid_filler_exclude']}{unsettled}")
+    print(f"{len(plans)} retention plans for {len(items)} items")
     return 0
 
 
@@ -475,6 +491,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     items.add_argument("--tts-url", default="http://127.0.0.1:8091")
     set_stage("set-plans", "Write leakage-checked plans for an item set.", _set_plans)
+    grid = set_stage("grid-plans", "Add leakage-checked retention plans for listed items of a run set.", _grid_plans)
+    grid.add_argument("--items", type=Path, required=True, help="Item ids, whitespace-separated (both sources).")
 
     preview = stages.add_parser("render-preview", help="Render one plan to an mp4, exactly as streamed.")
     preview.add_argument("plan", type=Path)
