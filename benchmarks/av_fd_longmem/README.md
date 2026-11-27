@@ -758,6 +758,22 @@ replacement, calibrated against these 40 labels.
 **Open:** the minimum `en` count for M5, and whether English items come from
 other sources.
 
+### 6. Validity is judged on the spoken answer (Euan, 2026-11-27)
+
+A G=0 or blind control counts as correct only if the model's **spoken** answer
+gives the reference answer. Where the LLM verdicts on the text and on the ASR
+of the audio agree, that verdict stands. Where they disagree, or where the LLM
+and key-token verdicts disagree, the control is judged by listening.
+
+**Why.** In two G=0 sessions the text reply was right but the speech was not
+(`sa-7dOKLC0UVfg-16` switches language and cuts off; `sa-JzqsCnefpWk-15`).
+The text channel hides Talker failures, which is why the plan scores both
+channels.
+
+The listening verdicts are kept as a record for M5 calibration
+(`labels/m4-listening.csv`, `labels/m4-listening-2.csv`). They do not feed
+into `score`.
+
 ## M4 build (2026-11-26)
 
 ### Commands
@@ -891,6 +907,75 @@ driving videos: counting and fine text at stream resolution. A failure here
 means the 7B VLM failed, not that MiniCPM-o will. Ungrounded English
 candidates may be revisited with a stronger VLM, or with English items from
 other sources, when the large set is built.
+
+### Validity results (2026-11-27, runs `m4-validity-gpu0`, `-gpu1`)
+
+The runs used one GPTQ server per GPU (ports 8099 and 8100), 59 items each, in
+G=0 → ablate-audio → ablate-video → blind order, after one warm-up session per
+server (`m4-warmup-gpu*`, not scored). All 472 sessions succeeded with no
+epoch changes. Every control had residency `in` and evicted fraction 0.00.
+Four sessions are `audio_clipped`; all four belong to items that failed G=0.
+
+**Valid items** (spoken-answer rule, §6; invalid questions removed, §5). The
+list is in `labels/m4-valid-items.txt`.
+
+| Stratum | Items | Invalid question | G=0 correct | Blind correct | Valid |
+| --- | --- | --- | --- | --- | --- |
+| OmniInteract `zh` | 40 | 3 | 25 | 3 | 23 |
+| StreamArena `zh` | 20 | 0 | 12 | 2 | 10 |
+| StreamArena `en` | 38 | 2 | 6 | 3 | 4 |
+| StreamArena `zh+en` | 20 | 1 | 15 | 1 | 14 |
+| All | 118 | 6 | 58 | 9 | **51** |
+
+- English yield is 4 of 38. The cause isn't only text size: English items
+  with neither fine text nor small detail also mostly fail (§5).
+- Of the 51 valid items, 10 are fine text and 2 are small detail.
+
+**Empirical modality** of the 51, from the ablations (LLM verdict on the text,
+k=1):
+
+| Declared | Either | Video only | Audio only | Both needed |
+| --- | --- | --- | --- | --- |
+| visual (36) | 17 | 11 | 3 | 5 |
+| av (8) | 5 | 0 | 2 | 1 |
+| audio (7) | 3 | 0 | 4 | 0 |
+| All | 25 | 11 | 9 | 6 |
+
+The declared modality predicts poorly: 20 of 36 declared-visual items can be
+answered without the video. With k=1, "both needed" may be noise rather than
+real fusion. The frozen-video ablation keeps the clip's first frame, so
+"audio only" can include what that frame shows.
+
+**Scorers against listening.** 34 controls were judged by ear: every one where
+the LLM and key-token verdicts disagreed, plus 3 where only the text and ASR
+verdicts did. 32 got a firm verdict (27 correct, 5 incorrect). Against those
+32, after the reference fixes below:
+
+| Scorer | Agrees | Too lenient | Too strict |
+| --- | --- | --- | --- |
+| LLM, text | 29 | 3 | 0 |
+| LLM, ASR | 21 | 1 | 10 |
+| Key-token, text | 13 | 2 | 17 |
+| Key-token, ASR | 13 | 1 | 18 |
+
+The key-token scorer fails mostly on short references written in a different
+form from the reply. The LLM on ASR is too strict, mainly on English, where
+Whisper merges words. The LLM on text is too lenient when the speech diverges
+from the text.
+
+**Reference fixes from listening.** Each item keeps its previous answer in
+`provenance.answer_fix`; the old files are `items.jsonl.pre-answer-fix`.
+
+| Item | Was | Now |
+| --- | --- | --- |
+| `oi-1q1a-0057-1` | 电动车 | 自行车（bicycle） |
+| `sa-QvvZlPDPKKU-8` | Left home | Left the room |
+| `sa-a45ibKWN4Q4-12` | Touching two phones together | Used the phone sharing function (touching two phones together) |
+| `sa-a45ibKWN4Q4-18` | 0.42 | Reduced by 42% |
+
+`oi-1q1a-0025-2` ("was the painting splashed-ink?") was moved to
+`invalid_question`. The model described the painting well but could not name
+the technique.
 
 ## Output layout
 
