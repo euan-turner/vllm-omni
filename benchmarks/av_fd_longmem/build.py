@@ -18,8 +18,8 @@ Stages, each resumable (LLM/VLM calls are cached, clips are cut deterministicall
    where its own observation stated the answer.
    Each candidate also gets an advisory ``fine_text`` flag (``annotate.fine_text``, given the
    evidence transcript): the answer must be read from small or dense on-screen text and is not
-   spoken. It is specific to the 640 px stream render.
-2. ``build_items``: picks ``n`` candidates, skipping ``fine_text`` ones, grounded first (StreamArena: quotas per stratum
+   spoken. It is recorded only: it agreed poorly with the M4 hand labels, so ``pick`` ignores it.
+2. ``build_items``: picks ``n`` candidates, grounded first (StreamArena: quotas per stratum
    ``zh``, ``en``, ``zh+en``), speaks their queries (TTS), lays each over a backdrop
    checked for visual leakage (its audio is muted, so only the query is heard) and writes
    ``items.jsonl`` and the set's ``filler.jsonl``. It refuses an item id that the pilot
@@ -328,10 +328,10 @@ def pick(candidates: Sequence[dict[str, Any]], *, n: int, per_stratum: dict[str,
 
     Grounding is advisory (decision 2026-11-26): the G=0 control on the model decides validity, so
     ungrounded candidates fill a quota once the grounded ones run out. Guessable answers are left to
-    the model's own blind control. Candidates flagged ``fine_text`` are skipped (decision 2026-11-27);
-    candidates annotated before that tag existed (M3, M4) have no flag and are not skipped.
+    the model's own blind control. The ``fine_text`` flag is recorded but not used: the text-only
+    tag found 4 of 24 hand-labelled M4 fine-text items (decision 2026-11-27).
     """
-    eligible = [c for c in candidates if c["status"] == "candidate" and not c["flags"].get("fine_text", False)]
+    eligible = [c for c in candidates if c["status"] == "candidate"]
     eligible.sort(key=lambda c: not c["grounding"]["grounded"])
     if per_stratum is None:
         return eligible[:n]

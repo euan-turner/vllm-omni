@@ -16,9 +16,9 @@ Each item gets one category (``CATEGORIES``):
 The first two are specific to the 640 px stream render (``materialise.ENCODE_SETTINGS``):
 a higher-resolution render may re-admit those items. The score summary reports G=0
 accuracy per stratum and category and excludes nothing; ``invalid_question`` items are
-to be left out of the retention grid. From M5 the LLM tag (``annotate.fine_text``) skips
-flagged candidates at pick time; the M4 ``fine_text`` labels calibrate that tag
-(decisions 2026-11-27).
+to be left out of the retention grid. The text-only LLM tag (``annotate.fine_text``) is
+recorded on candidates but not used, because it found 4 of the 24 hand-labelled M4
+fine-text items (decisions 2026-11-27).
 
 Design: README "Decisions for M4 onwards" §5.
 External dependencies: none (translations come from the caller).

@@ -349,13 +349,12 @@ def test_pick_skips_excluded_candidates_and_keeps_candidate_order() -> None:
     assert [c["item_id"] for c in pick(candidates, n=3)] == ["a", "c", "d"]
 
 
-def test_pick_skips_fine_text_candidates_and_keeps_those_annotated_before_the_tag() -> None:
+def test_pick_ignores_the_fine_text_flag() -> None:
     fine = _candidate("a", "zh", "visual") | {"flags": {"fine_text": True}}
     kept = _candidate("b", "zh", "visual") | {"flags": {"fine_text": False}}
-    untagged = _candidate("c", "zh", "visual")
 
-    assert [c["item_id"] for c in pick([fine, kept, untagged], n=3)] == ["b", "c"]
-    assert [c["item_id"] for c in pick([fine, kept, untagged], n=3, per_stratum={"zh": 3})] == ["b", "c"]
+    assert [c["item_id"] for c in pick([fine, kept], n=2)] == ["a", "b"]
+    assert [c["item_id"] for c in pick([fine, kept], n=2, per_stratum={"zh": 2})] == ["a", "b"]
 
 
 def test_pick_per_stratum_keeps_mixed_language_videos_apart_and_spreads_modalities() -> None:

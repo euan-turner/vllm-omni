@@ -659,9 +659,8 @@ backdrops are matched to an item by stratum and a different `L1`.
 
 There is no pre-filter on colour or count questions. Excluded items are
 reported, along with the blind-correct rate per answer type. The LLM blind
-pre-check has been removed from the pipeline. From M5, `pick` skips
-candidates that the LLM tags as fine on-screen text; whether that tag stays is
-open (see §5).
+pre-check has been removed from the pipeline. Fine on-screen text is likewise
+not pre-filtered: the LLM tag for it is recorded but unused (see §5).
 
 **Why.**
 
@@ -750,10 +749,11 @@ the `fine_text` prompt (v1, question + answer + evidence transcript) finds 4 of
 24 (recall 0.17, precision 0.33, κ 0.10). It misses even spreadsheet cells
 (`sa-Yo7ellmlH4Q-6`, `-8`) and a GitHub star count (`sa-j_ZPV10bu54-18`). The
 labels follow apparent text size, which the question text does not show:
-small brand names and price tags were labelled fine text. `pick` skips
-candidates the tag flags (from M5; M3 and M4 candidates have no flag). Whether
-to keep that, or replace the tag with a check on the frames that could also
-catch small detail, is **open**.
+small brand names and price tags were labelled fine text. The tag is still
+recorded in each candidate's `flags`, but `pick` ignores it (Euan,
+2026-11-27): it would have dropped 12 M4 items, only 4 of them fine text. A
+check on the frames, which could also catch small detail, is the candidate
+replacement, calibrated against these 40 labels.
 
 **Open:** the minimum `en` count for M5, and whether English items come from
 other sources.
