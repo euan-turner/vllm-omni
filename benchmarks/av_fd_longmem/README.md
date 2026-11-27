@@ -482,6 +482,10 @@ python -m benchmarks.av_fd_longmem run $P/m3-oi-*.json --run-id m3-oi --base-url
 python -m benchmarks.av_fd_longmem score m3-sa m3-oi --asr-device cuda:0 --llm-url http://127.0.0.1:8200
 ```
 
+`summary.md` shows each probe's spoken query. With `--llm-url`, every query,
+reply and answer that contains Chinese gets an English translation under it
+(prompt `translate_zh_en`, display only).
+
 `--llm-url` adds an LLM answer-match verdict. Since 2026-11-26 it is the
 **primary** verdict and the key-token verdict is secondary; `summary.md` lists
 every disagreement for listening. It is **uncalibrated**; the plan's judge is M5. English output audio is
@@ -655,7 +659,8 @@ backdrops are matched to an item by stratum and a different `L1`.
 
 There is no pre-filter on colour or count questions. Excluded items are
 reported, along with the blind-correct rate per answer type. The LLM blind
-pre-check has been removed from the pipeline.
+pre-check has been removed from the pipeline. Fine on-screen text is the one
+question type filtered before G=0, from M5 only (see §5).
 
 **Why.**
 
@@ -694,6 +699,43 @@ judge. The LLM verdict is one call on a 4-bit model, and the same
 `answer_match` prompt also grounds items, so selection and scoring errors can
 correlate.
 
+### 5. Fine on-screen text is reported in M4 and filtered from M5 (Euan, 2026-11-27)
+
+An item is **fine text** when its answer must be read from small or dense
+on-screen text (spreadsheet cells, document or code text, software UI, slide
+body text, small print) **and** is not spoken in the evidence. Large signs, shop
+price tags, brand names on packaging, titles and captions are not fine text.
+
+- **M4:** nothing is excluded. You label the 118 items by hand from
+  `fine-text-sheet`, which lists query, answer, evidence clip and evidence
+  transcript without results. `score --fine-text-labels` then reports G=0 per
+  stratum for fine-text vs other items.
+- **M5 onwards:** `set-annotate` flags each candidate with the LLM
+  `fine_text` prompt (given the evidence transcript), and `pick` skips flagged
+  candidates. A malformed reply keeps the candidate (`fine_text: false`, with
+  its `reply_error`), since G=0 decides anyway. The tag is provisional until it
+  is checked against the M4 hand labels.
+
+**Why.**
+
+- In M4, English StreamArena passed G=0 on 7 of 38 items. Most failures ask
+  for text that is not legible at the 640 px stream render (M0 found the same:
+  25 of the 39 `en` candidates are programming tutorials). G=0 already rejects
+  these items, so the filter is for yield only: it saves sessions on
+  candidates that will fail.
+- The cause is the 640 px render, not the 1 fps rate. The exclusion holds for
+  this render setting only: a higher-resolution render may re-admit these
+  items.
+- A spoken answer does not count, because slide figures that the presenter
+  reads aloud pass G=0 (`sa-a45ibKWN4Q4-18`, 0.42; `sa-j_ZPV10bu54-6`, over 85%).
+- Hand labels, blind to the results, keep M4 from being scored by a rule
+  derived from its own failures. They also avoid giving the uncalibrated LLM
+  that already selects and scores the items a third role.
+
+**Open:** filtering fine text removes most `en` tutorial items, so `en` will
+be mostly walking and driving video. The minimum `en` count for M5, and whether
+English items come from other sources, are not decided.
+
 ## M4 build (2026-11-26)
 
 ### Commands
@@ -722,6 +764,15 @@ python -m benchmarks.av_fd_longmem set-plans --set m4 --source omniinteract --as
 
 The OmniInteract sample is prefix-stable, so `--n 100` contains the M3
 candidates and reuses their cached replies.
+
+Fine-text labels (§5), with the LLM up for the translation columns:
+
+```bash
+python -m benchmarks.av_fd_longmem fine-text-sheet --set m4 --llm-url http://127.0.0.1:8200
+# fill the fine_text column (yes/no) in <dataset-root>/labels/m4-fine-text.csv, then:
+python -m benchmarks.av_fd_longmem score m4-validity-gpu0 m4-validity-gpu1 --asr-device cuda:0 \
+  --llm-url http://127.0.0.1:8200 --fine-text-labels ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text.csv
+```
 
 ### Rule changes (Euan, 2026-11-26)
 

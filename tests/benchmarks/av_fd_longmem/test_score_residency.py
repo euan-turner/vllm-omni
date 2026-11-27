@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.av_fd_longmem.evaluate import _summary_markdown
+from benchmarks.av_fd_longmem.evaluate import _summary_markdown, _texts, _translations
 from benchmarks.av_fd_longmem.residency import (
     TraceRejectedError,
     append_chunk,
@@ -198,8 +198,8 @@ def test_a_trace_with_dropped_records_is_rejected(tmp_path: Path) -> None:
 
 
 def test_summary_leads_with_the_llm_verdict_and_lists_scorer_disagreements() -> None:
-    row = {"plan_id": "p", "kind": "control_g0", "item_id": "i", "gap": 0, "residency": "in", "evicted_frac": 0.0,
-           "rehearsed": False, "reply": "粉色的花", "answer": "主色调是粉色"}  # fmt: skip
+    row = {"plan_id": "p", "kind": "control_g0", "item_id": "i", "query": "花是什么颜色", "gap": 0, "residency": "in",
+           "evicted_frac": 0.0, "rehearsed": False, "reply": "粉色的花", "answer": "主色调是粉色"}  # fmt: skip
     rows = [
         row | {"transcript": "incorrect", "asr": "correct", "llm_transcript": True, "llm_asr": True},
         row | {"plan_id": "q", "transcript": "correct", "asr": "silent", "llm_transcript": True, "llm_asr": None},
@@ -213,3 +213,18 @@ def test_summary_leads_with_the_llm_verdict_and_lists_scorer_disagreements() -> 
     assert "| q |" not in disagreements
     assert "Primary verdict: LLM match" in table
     assert "Primary verdict: key-token" in _summary_markdown("r", rows, llm_primary=False)
+    assert "| False | 花是什么颜色 | 粉色的花 | 主色调是粉色 |" in table
+
+
+def test_translations_cover_only_chinese_texts_and_show_under_the_original() -> None:
+    translate = {"花是什么颜色": "What colour were the flowers", "粉色": ""}.get
+    texts = {"query": "花是什么颜色", "reply": "Pink.", "answer": "粉色"}
+
+    translations = _translations(texts, translate)
+    assert translations == {"query": "What colour were the flowers", "answer": ""}
+    assert _translations(texts, None) == {}
+
+    row = {**texts, "translations": translations}
+    assert (
+        _texts(row) == "花是什么颜色<br>*en: What colour were the flowers* | Pink. | 粉色<br>*en: (translation failed)*"
+    )

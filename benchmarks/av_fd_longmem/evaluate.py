@@ -21,6 +21,12 @@ judge (M5) replaces it before the M6 benchmark runs. Without ``llm_match`` (the
 pilot) the key-token verdict is the primary one. Key-token matching is never the
 benchmark's final score; from M6 it is only a column that flags judge disagreements.
 
+Each summary row shows the spoken query. With a ``translate`` callable, every
+query, reply and answer that contains Chinese also gets an English translation
+under it (display only; no verdict reads it). With hand ``fine_text_labels``
+(``fine_text.read_labels``), the summary adds G=0 accuracy per stratum for
+fine-text vs other items; nothing is excluded.
+
 External dependencies: funasr and transformers Whisper (ASR channel); zhconv.
 """
 
@@ -32,6 +38,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from benchmarks.av_fd_longmem.asr import SAMPLE_RATE, BilingualTranscriber, read_audio_f32
+from benchmarks.av_fd_longmem.fine_text import g0_breakdown, has_han
 from benchmarks.av_fd_longmem.residency import TraceRejectedError, load_session_trace, probe_residency
 from benchmarks.av_fd_longmem.schema import Item, SessionPlan, read_json, read_jsonl
 from benchmarks.av_fd_longmem.score import TimedText, judge_probe, transcript_chunks, verdict_rows
@@ -66,9 +73,25 @@ def _items(dataset_root: Path, set_name: str) -> dict[str, Item]:
 #: (item, reply text) -> whether the reply gives the item's answer.
 LlmMatch = Callable[[Item, str], bool]
 
+#: Chinese text -> its English translation ("" when the translation failed).
+Translate = Callable[[str], str]
+
+
+def _translations(texts: dict[str, str], translate: Translate | None) -> dict[str, str]:
+    """English translations of the texts that contain Chinese characters, keyed like ``texts``."""
+    if translate is None:
+        return {}
+    return {name: translate(text) for name, text in texts.items() if has_han(text)}
+
 
 def evaluate_run(
-    dataset_root: Path, run_id: str, *, asr: BilingualTranscriber, llm_match: LlmMatch | None = None
+    dataset_root: Path,
+    run_id: str,
+    *,
+    asr: BilingualTranscriber,
+    llm_match: LlmMatch | None = None,
+    translate: Translate | None = None,
+    fine_text_labels: dict[str, bool] | None = None,
 ) -> list[dict[str, object]]:
     run_dir = dataset_root / "runs" / run_id
     items_by_set: dict[str, dict[str, Item]] = {}
@@ -128,6 +151,9 @@ def evaluate_run(
                     "plan_id": plan.plan_id,
                     "kind": plan.kind,
                     "item_id": item.item_id,
+                    "source": item.source,
+                    "stratum": item.provenance.get("stratum", "-"),
+                    "query": item.query_text,
                     "gap": probe.gap_chunks,
                     "residency": residency.label,
                     "evicted_frac": residency.evicted_token_frac,
@@ -138,12 +164,16 @@ def evaluate_run(
                     "rehearsed": by_text.rehearsed,
                     "reply": by_text.reply,
                     "answer": item.answer,
+                    "translations": _translations(
+                        {"query": item.query_text, "reply": by_text.reply, "answer": item.answer}, translate
+                    ),
                 }
             )
     (run_dir / "labels.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in labels))
     (run_dir / "verdicts.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in verdicts))
     (run_dir / "summary.md").write_text(
-        _summary_markdown(run_id, rows, llm_primary=llm_match is not None), encoding="utf-8"
+        _summary_markdown(run_id, rows, llm_primary=llm_match is not None, fine_text_labels=fine_text_labels),
+        encoding="utf-8",
     )
     return rows
 
@@ -152,20 +182,56 @@ def _llm(match: object) -> str:
     return "" if match is None else "correct" if match else "incorrect"
 
 
+def _cell(row: dict[str, object], name: str) -> str:
+    """A text column, with its English translation on a second line when the row has one."""
+    text = str(row.get(name, "")).replace("|", "/").replace("\n", " ")
+    translations = row.get("translations") or {}
+    if name not in translations:
+        return text
+    en = str(translations[name]).replace("|", "/").replace("\n", " ") or "(translation failed)"
+    return f"{text}<br>*en: {en}*"
+
+
+def _texts(row: dict[str, object]) -> str:
+    return f"{_cell(row, 'query')} | {_cell(row, 'reply')} | {_cell(row, 'answer')}"
+
+
 def _disagreements(rows: list[dict[str, object]]) -> list[str]:
     lines = []
     for row in rows:
         for channel in ("transcript", "asr"):
             llm = row.get(f"llm_{channel}")
             if llm is not None and (row[channel] == "correct") != llm:
-                lines.append(
-                    f"| {row['plan_id']} | {channel} | {_llm(llm)} | {row[channel]} | "
-                    f"{str(row['reply']).replace('|', '/')} | {row['answer']} |"
-                )
+                lines.append(f"| {row['plan_id']} | {channel} | {_llm(llm)} | {row[channel]} | {_texts(row)} |")
     return lines
 
 
-def _summary_markdown(run_id: str, rows: list[dict[str, object]], *, llm_primary: bool) -> str:
+def _fine_text_section(rows: list[dict[str, object]], labels: dict[str, bool]) -> list[str]:
+    def cell(counts: list[int]) -> str:
+        return f"{counts[0]} / {counts[1]}" if counts[1] else "-"
+
+    return [
+        "",
+        "## G=0 by fine on-screen text (hand labels)",
+        "",
+        "Correct G=0 controls out of total. Nothing is excluded; the labels are blind to the results.",
+        "",
+        "| stratum | fine text | other | unlabelled |",
+        "|---|---|---|---|",
+        *(
+            f"| {r['stratum']} | {cell(r['fine_text'])} | {cell(r['other'])} | {cell(r['unlabelled'])} |"
+            for r in g0_breakdown(rows, labels)
+        ),
+    ]
+
+
+def _summary_markdown(
+    run_id: str,
+    rows: list[dict[str, object]],
+    *,
+    llm_primary: bool,
+    fine_text_labels: dict[str, bool] | None = None,
+) -> str:
     primary = (
         "Primary verdict: LLM match (uncalibrated). Key-token verdicts are secondary."
         if llm_primary
@@ -177,28 +243,30 @@ def _summary_markdown(run_id: str, rows: list[dict[str, object]], *, llm_primary
         primary,
         "",
         "| plan | kind | item | gap | residency | evicted frac | llm (transcript / asr) | key-token (transcript / asr) "
-        "| rehearsed | reply | answer |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| rehearsed | query | reply | answer |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         if "skipped" in row:
-            lines.append(f"| {row['plan_id']} | skipped: {row['skipped']} ||||||||||")
+            lines.append(f"| {row['plan_id']} | skipped: {row['skipped']} |||||||||||")
             continue
         frac = row["evicted_frac"]
         lines.append(
             f"| {row['plan_id']} | {row['kind']} | {row['item_id']} | {row['gap']} | {row['residency']} | "
             f"{'' if frac is None else f'{frac:.2f}'} | {_llm(row['llm_transcript'])} / {_llm(row['llm_asr'])} | "
-            f"{row['transcript']} / {row['asr']} | {row['rehearsed']} | "
-            f"{str(row['reply']).replace('|', '/')} | {row['answer']} |"
+            f"{row['transcript']} / {row['asr']} | {row['rehearsed']} | {_texts(row)} |"
         )
-    disagreements = _disagreements([row for row in rows if "skipped" not in row])
+    scored = [row for row in rows if "skipped" not in row]
+    if fine_text_labels is not None:
+        lines += _fine_text_section(scored, fine_text_labels)
+    disagreements = _disagreements(scored)
     if disagreements:
         lines += [
             "",
             "## Scorer disagreements (listen to these)",
             "",
-            "| plan | channel | llm | key-token | reply | answer |",
-            "|---|---|---|---|---|---|",
+            "| plan | channel | llm | key-token | query | reply | answer |",
+            "|---|---|---|---|---|---|---|",
             *disagreements,
         ]
     return "\n".join(lines) + "\n"

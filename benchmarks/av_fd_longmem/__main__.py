@@ -6,6 +6,7 @@ Stages:
 - ``build-pilot``: OmniInteract pilot items, filler and plans (needs a Qwen3-TTS server).
 - ``run``: stream plans against a deployed duplex server, one session at a time.
 - ``score``: residency labels, answer verdicts and a per-probe summary for a run.
+- ``fine-text-sheet``: a set's items as a CSV to label by hand for fine on-screen text (no run results).
 - ``single-plans``: single-probe retention plans for one built item at several lags.
 - ``audit-omniinteract``: M0 onset audit of an OmniInteract subset (onset match, offsets, pre-onset room).
 - ``audit-streamarena``: M0 StreamArena exclusion counts, plus evidence/filler clips of fetched videos.
@@ -95,8 +96,9 @@ def _score(args: argparse.Namespace) -> int:
 
     asr = _transcriber(args.asr_device)
     llm_match = None
+    translate = None
     if args.llm_url:
-        from benchmarks.av_fd_longmem.annotate import answers_match
+        from benchmarks.av_fd_longmem.annotate import answers_match, translate_zh_en
         from benchmarks.av_fd_longmem.llm import LLM_MODEL, LLM_REVISION, CachedChat, ChatModel
 
         chat = CachedChat(ChatModel(args.llm_url, LLM_MODEL, LLM_REVISION), args.dataset_root / "cache" / "llm")
@@ -104,9 +106,32 @@ def _score(args: argparse.Namespace) -> int:
         def llm_match(item, reply: str) -> bool:
             return bool(answers_match(chat, item.query_text, item.answer, reply).output["match"])
 
+        def translate(text: str) -> str:
+            return str(translate_zh_en(chat, text).output["en"])
+
+    labels = None
+    if args.fine_text_labels:
+        from benchmarks.av_fd_longmem.fine_text import read_labels
+
+        labels = read_labels(args.fine_text_labels)
     for run_id in args.run_ids:
-        evaluate_run(args.dataset_root, run_id, asr=asr, llm_match=llm_match)
+        evaluate_run(
+            args.dataset_root, run_id, asr=asr, llm_match=llm_match, translate=translate, fine_text_labels=labels
+        )
         print((args.dataset_root / "runs" / run_id / "summary.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def _fine_text_sheet(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.annotate import translate_zh_en
+    from benchmarks.av_fd_longmem.fine_text import sheet_rows, write_sheet
+    from benchmarks.av_fd_longmem.llm import LLM_MODEL, LLM_REVISION, CachedChat, ChatModel
+
+    chat = CachedChat(ChatModel(args.llm_url, LLM_MODEL, LLM_REVISION), args.dataset_root / "cache" / "llm")
+    rows = sheet_rows(args.dataset_root, args.set, lambda text: str(translate_zh_en(chat, text).output["en"]))
+    out = args.out or args.dataset_root / "labels" / f"{args.set}-fine-text.csv"
+    write_sheet(out, rows)
+    print(f"{len(rows)} items -> {out}")
     return 0
 
 
@@ -361,9 +386,22 @@ def main(argv: list[str] | None = None) -> int:
     score.add_argument("run_ids", nargs="+")
     score.add_argument("--asr-device", default="cuda:1")
     score.add_argument(
-        "--llm-url", help="LLM server for the primary (uncalibrated) answer-match verdict; omit for key-token only."
+        "--llm-url",
+        help="LLM server for the primary (uncalibrated) answer-match verdict and the summary's zh->en translations; "
+        "omit for key-token only.",
+    )
+    score.add_argument(
+        "--fine-text-labels", type=Path, help="Filled fine-text-sheet CSV: adds G=0 per stratum, fine text vs other."
     )
     score.set_defaults(handler=_score)
+
+    sheet = stages.add_parser(
+        "fine-text-sheet", help="Write a hand-labelling sheet of a set's items for fine on-screen text (no results)."
+    )
+    sheet.add_argument("--set", required=True)
+    sheet.add_argument("--llm-url", required=True, help="LLM server for the zh->en translation columns.")
+    sheet.add_argument("--out", type=Path, help="Default: <dataset-root>/labels/<set>-fine-text.csv")
+    sheet.set_defaults(handler=_fine_text_sheet)
 
     single = stages.add_parser("single-plans", help="Single-probe retention plans for one item at several lags.")
     single.add_argument("--item", required=True, help="item_id from omniinteract/items.jsonl")

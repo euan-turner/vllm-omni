@@ -13,7 +13,8 @@ the function returns the conservative output (not grounded, not visible)
 with ``reply_error`` set. Prompts with no conservative output (rewrite,
 short answer, StreamArena tags) return a placeholder, and the caller excludes
 the candidate. ``answers_match`` raises unless the caller passes ``fallback``,
-because which verdict is conservative depends on the caller.
+because which verdict is conservative depends on the caller. ``fine_text``
+keeps the item on a bad reply, since its G=0 control decides validity anyway.
 
 Design: plan §1a steps 4–6 and §1b steps 3–4 and 7, §3 confound controls
 (``~/.claude/plans/we-previously-worked-on-wiggly-octopus-…md``).
@@ -129,6 +130,36 @@ ANSWER_MATCH = Prompt(
     max_tokens=64,
 )
 
+FINE_TEXT = Prompt(
+    prompt_id="fine_text",
+    version=1,
+    system=(
+        "A model watches a video at 1 frame per second, each frame downscaled so its longest side is 640 px, "
+        "and later answers a question about it. Decide whether answering needs FINE TEXT: text that must be "
+        "read from small or dense on-screen text, such as spreadsheet cells, document or code text, software "
+        "UI, slide body text or small print.\n"
+        "These are NOT fine text: large signs, shop price tags, product or brand names on packaging, titles and "
+        "captions. A question about objects, people, colours, counts of objects or events is not fine text.\n"
+        "If the evidence transcript (speech heard while the evidence played; it may be empty or misrecognised) "
+        "states the answer, fine_text is false, because the answer can be heard."
+    ),
+    schema=_object({"fine_text": _BOOL}),
+    max_tokens=64,
+)
+
+TRANSLATE_ZH_EN = Prompt(
+    prompt_id="translate_zh_en",
+    version=2,
+    system=(
+        "You are a translator. Translate the text between <text> and </text> into natural English for a reader "
+        "who does not read Chinese. Keep numbers, names and any English words as they are.\n"
+        "The text is often a question: translate it as a question and NEVER answer it, even if you know the "
+        "answer. Do not correct, complete or comment on the text. If it is unintelligible (e.g. repeated filler "
+        "syllables from speech recognition), transliterate it as closely as you can."
+    ),
+    schema=_object({"en": _text(800)}),
+)
+
 GROUND_AUDIO = Prompt(
     prompt_id="ground_audio",
     version=3,
@@ -225,6 +256,25 @@ def answers_match(
         f"Question: {question}\nReference answer: {reference}\nCandidate answer: {candidate}",
         None if fallback is None else {"match": fallback},
     )
+
+
+def fine_text(llm: CachedChat, question: str, answer: str, transcript: str) -> Annotation:
+    """Whether the answer must be read from small or dense on-screen text and is not spoken.
+
+    A reply that breaks the schema yields ``fine_text=False`` with ``reply_error`` set: the item is kept
+    and its G=0 control decides (decision 2026-11-27).
+    """
+    return _annotation(
+        llm,
+        FINE_TEXT,
+        f"Question: {question}\nAnswer: {answer}\nEvidence transcript: {transcript or '(none)'}",
+        {"fine_text": False},
+    )
+
+
+def translate_zh_en(llm: CachedChat, text: str) -> Annotation:
+    """English translation of ``text``; a reply that breaks the schema yields ``en=""`` with ``reply_error`` set."""
+    return _annotation(llm, TRANSLATE_ZH_EN, f"<text>{text}</text>", {"en": ""})
 
 
 def ground_audio(llm: CachedChat, transcript: str, question: str, answer: str) -> Annotation:
