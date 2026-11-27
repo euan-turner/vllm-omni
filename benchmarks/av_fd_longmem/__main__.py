@@ -6,7 +6,7 @@ Stages:
 - ``build-pilot``: OmniInteract pilot items, filler and plans (needs a Qwen3-TTS server).
 - ``run``: stream plans against a deployed duplex server, one session at a time.
 - ``score``: residency labels, answer verdicts and a per-probe summary for a run.
-- ``fine-text-sheet``: a set's items as a CSV to label by hand for fine on-screen text (no run results).
+- ``fine-text-sheet``: a set's items as a CSV to label by hand with item categories (no run results).
 - ``single-plans``: single-probe retention plans for one built item at several lags.
 - ``audit-omniinteract``: M0 onset audit of an OmniInteract subset (onset match, offsets, pre-onset room).
 - ``audit-streamarena``: M0 StreamArena exclusion counts, plus evidence/filler clips of fetched videos.
@@ -109,14 +109,14 @@ def _score(args: argparse.Namespace) -> int:
         def translate(text: str) -> str:
             return str(translate_zh_en(chat, text).output["en"])
 
-    labels = None
-    if args.fine_text_labels:
-        from benchmarks.av_fd_longmem.fine_text import read_labels
+    categories = None
+    if args.item_categories:
+        from benchmarks.av_fd_longmem.fine_text import read_categories
 
-        labels = read_labels(args.fine_text_labels)
+        categories = read_categories(args.item_categories)
     for run_id in args.run_ids:
         evaluate_run(
-            args.dataset_root, run_id, asr=asr, llm_match=llm_match, translate=translate, fine_text_labels=labels
+            args.dataset_root, run_id, asr=asr, llm_match=llm_match, translate=translate, item_categories=categories
         )
         print((args.dataset_root / "runs" / run_id / "summary.md").read_text(encoding="utf-8"))
     return 0
@@ -391,12 +391,14 @@ def main(argv: list[str] | None = None) -> int:
         "omit for key-token only.",
     )
     score.add_argument(
-        "--fine-text-labels", type=Path, help="Filled fine-text-sheet CSV: adds G=0 per stratum, fine text vs other."
+        "--item-categories",
+        type=Path,
+        help="Filled fine-text-sheet CSV (item_id, category): adds G=0 per stratum and item category.",
     )
     score.set_defaults(handler=_score)
 
     sheet = stages.add_parser(
-        "fine-text-sheet", help="Write a hand-labelling sheet of a set's items for fine on-screen text (no results)."
+        "fine-text-sheet", help="Write a hand-labelling sheet of a set's items for item categories (no results)."
     )
     sheet.add_argument("--set", required=True)
     sheet.add_argument("--llm-url", required=True, help="LLM server for the zh->en translation columns.")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fine on-screen text: the blind labelling sheet, reading its labels and the G=0 breakdown.
+"""Item categories: the labelling sheet without results, reading its labels and the G=0 breakdown.
 
 External dependencies: none.
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from benchmarks.av_fd_longmem.evaluate import _summary_markdown
-from benchmarks.av_fd_longmem.fine_text import SHEET_FIELDS, g0_breakdown, read_labels, sheet_rows, write_sheet
+from benchmarks.av_fd_longmem.fine_text import SHEET_FIELDS, g0_breakdown, read_categories, sheet_rows, write_sheet
 from benchmarks.av_fd_longmem.schema import ClipRef, Item, ItemClips, QueryClip, write_jsonl
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -60,26 +60,26 @@ def test_sheet_lists_both_sources_sorted_with_chinese_translated_and_no_results(
     assert rows[1]["query_en"] == rows[1]["answer_en"] == ""
     assert sorted(translated) == sorted(["多少钱", "6.95元", "六块九五"])
     assert rows[0]["evidence_clip"] == str(tmp_path / "omniinteract/clips/evidence/oi-a__e0.mp4")
-    assert rows[0]["fine_text"] == ""
+    assert rows[0]["category"] == ""
 
 
 def test_sheet_round_trips_labels_and_refuses_to_overwrite(tmp_path: Path) -> None:
     path = tmp_path / "labels.csv"
-    rows = [dict.fromkeys(SHEET_FIELDS, "") | {"item_id": i, "fine_text": v} for i, v in
-            [("a", "yes"), ("b", " N "), ("c", ""), ("d", "TRUE")]]  # fmt: skip
+    rows = [dict.fromkeys(SHEET_FIELDS, "") | {"item_id": i, "category": v} for i, v in
+            [("a", "fine_text"), ("b", " small_detail "), ("c", ""), ("d", "invalid_question"), ("e", "none")]]  # fmt: skip
     write_sheet(path, rows)
 
-    assert read_labels(path) == {"a": True, "b": False, "d": True}
+    assert read_categories(path) == {"a": "fine_text", "b": "small_detail", "d": "invalid_question", "e": "none"}
     with pytest.raises(FileExistsError):
         write_sheet(path, rows)
 
 
-def test_read_labels_rejects_an_unclear_label(tmp_path: Path) -> None:
+def test_read_categories_rejects_an_unknown_category(tmp_path: Path) -> None:
     path = tmp_path / "labels.csv"
-    write_sheet(path, [dict.fromkeys(SHEET_FIELDS, "") | {"item_id": "a", "fine_text": "maybe"}])
+    write_sheet(path, [dict.fromkeys(SHEET_FIELDS, "") | {"item_id": "a", "category": "yes"}])
 
-    with pytest.raises(ValueError, match="a: fine_text 'maybe'"):
-        read_labels(path)
+    with pytest.raises(ValueError, match="a: category 'yes'"):
+        read_categories(path)
 
 
 def _row(item_id: str, kind: str, llm: bool | None, key: str = "incorrect", stratum: str = "en") -> dict:
@@ -89,7 +89,7 @@ def _row(item_id: str, kind: str, llm: bool | None, key: str = "incorrect", stra
             "reply": "r", "answer": "a"}  # fmt: skip
 
 
-def test_g0_breakdown_counts_only_g0_controls_per_stratum_and_label() -> None:
+def test_g0_breakdown_counts_only_g0_controls_per_stratum_and_category() -> None:
     rows = [
         _row("a", "control_g0", True),
         _row("a", "control_blind", True),
@@ -98,15 +98,23 @@ def test_g0_breakdown_counts_only_g0_controls_per_stratum_and_label() -> None:
         _row("d", "control_g0", True, stratum="zh"),
     ]
 
-    assert g0_breakdown(rows, {"a": True, "b": True, "c": False}) == [
-        {"stratum": "streamarena en", "fine_text": [1, 2], "other": [1, 1], "unlabelled": [0, 0]},
-        {"stratum": "streamarena zh", "fine_text": [0, 0], "other": [0, 0], "unlabelled": [1, 1]},
-    ]
+    empty = {
+        "fine_text": [0, 0],
+        "small_detail": [0, 0],
+        "invalid_question": [0, 0],
+        "none": [0, 0],
+        "unlabelled": [0, 0],
+    }
+    assert g0_breakdown(rows, {"a": "fine_text", "b": "fine_text", "c": "none"}) == {
+        "streamarena en": empty | {"fine_text": [1, 2], "none": [1, 1]},
+        "streamarena zh": empty | {"unlabelled": [1, 1]},
+    }
 
 
-def test_summary_adds_the_breakdown_only_with_labels() -> None:
+def test_summary_adds_the_category_breakdown_only_with_labels() -> None:
     rows = [_row("a", "control_g0", True), _row("b", "control_g0", False)]
 
-    with_labels = _summary_markdown("r", rows, llm_primary=True, fine_text_labels={"a": True})
-    assert "| streamarena en | 1 / 1 | - | 0 / 1 |" in with_labels
-    assert "fine on-screen text" not in _summary_markdown("r", rows, llm_primary=True)
+    with_labels = _summary_markdown("r", rows, llm_primary=True, item_categories={"a": "small_detail"})
+    assert "| stratum | fine text | small detail | invalid question | none | unlabelled |" in with_labels
+    assert "| streamarena en | - | 1 / 1 | - | - | 0 / 1 |" in with_labels
+    assert "item category" not in _summary_markdown("r", rows, llm_primary=True)

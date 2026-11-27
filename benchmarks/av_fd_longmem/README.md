@@ -659,8 +659,9 @@ backdrops are matched to an item by stratum and a different `L1`.
 
 There is no pre-filter on colour or count questions. Excluded items are
 reported, along with the blind-correct rate per answer type. The LLM blind
-pre-check has been removed from the pipeline. Fine on-screen text is the one
-question type filtered before G=0, from M5 only (see §5).
+pre-check has been removed from the pipeline. From M5, `pick` skips
+candidates that the LLM tags as fine on-screen text; whether that tag stays is
+open (see §5).
 
 **Why.**
 
@@ -699,42 +700,63 @@ judge. The LLM verdict is one call on a 4-bit model, and the same
 `answer_match` prompt also grounds items, so selection and scoring errors can
 correlate.
 
-### 5. Fine on-screen text is reported in M4 and filtered from M5 (Euan, 2026-11-27)
+### 5. Hand item categories are reported in M4; invalid questions leave the grid (Euan, 2026-11-27)
 
-An item is **fine text** when its answer must be read from small or dense
-on-screen text (spreadsheet cells, document or code text, software UI, slide
-body text, small print) **and** is not spoken in the evidence. Large signs, shop
-price tags, brand names on packaging, titles and captions are not fine text.
+Each M4 item was labelled by hand into one category, from `fine-text-sheet` and
+a frame viewer that showed no results:
 
-- **M4:** nothing is excluded. You label the 118 items by hand from
-  `fine-text-sheet`, which lists query, answer, evidence clip and evidence
-  transcript without results. `score --fine-text-labels` then reports G=0 per
-  stratum for fine-text vs other items.
-- **M5 onwards:** `set-annotate` flags each candidate with the LLM
-  `fine_text` prompt (given the evidence transcript), and `pick` skips flagged
-  candidates. A malformed reply keeps the candidate (`fine_text: false`, with
-  its `reply_error`), since G=0 decides anyway. The tag is provisional until it
-  is checked against the M4 hand labels.
+| Category | Meaning | M4 items |
+| --- | --- | --- |
+| `fine_text` | The answer must be read from small or dense on-screen text (spreadsheet cells, document or code text, UI, slide body text, small print, distant signs) and is not spoken | 24 |
+| `small_detail` | The answer is shown, but too small or brief to make out, and is not text (flags in a thumbnail, a count of small objects, an object at the frame edge) | 16 |
+| `invalid_question` | Not answerable from memory of the evidence: outside knowledge, arithmetic, a subjective or degenerate question | 5 |
+| `none` | None of these | 73 |
 
-**Why.**
+- **M4:** `score --item-categories` reports G=0 per stratum and category and
+  excludes nothing. `invalid_question` items are left out of the retention
+  grid. Of the 56 valid items (G=0 correct, blind wrong) only
+  `sa-H3sXq0Ns9_c-15` is one, which leaves 55.
+- **The first two categories hold for the 640 px render only.** The cause is
+  resolution, not the 1 fps rate, so a higher-resolution render may re-admit
+  these items.
+- **A spoken answer is not fine text.** Slide figures that the presenter reads
+  aloud pass G=0 (`sa-a45ibKWN4Q4-18`, 0.42; `sa-j_ZPV10bu54-6`, over 85%).
 
-- In M4, English StreamArena passed G=0 on 7 of 38 items. Most failures ask
-  for text that is not legible at the 640 px stream render (M0 found the same:
-  25 of the 39 `en` candidates are programming tutorials). G=0 already rejects
-  these items, so the filter is for yield only: it saves sessions on
-  candidates that will fail.
-- The cause is the 640 px render, not the 1 fps rate. The exclusion holds for
-  this render setting only: a higher-resolution render may re-admit these
-  items.
-- A spoken answer does not count, because slide figures that the presenter
-  reads aloud pass G=0 (`sa-a45ibKWN4Q4-18`, 0.42; `sa-j_ZPV10bu54-6`, over 85%).
-- Hand labels, blind to the results, keep M4 from being scored by a rule
-  derived from its own failures. They also avoid giving the uncalibrated LLM
-  that already selects and scores the items a third role.
+**G=0 by category** (both runs, LLM verdict on the transcript):
 
-**Open:** filtering fine text removes most `en` tutorial items, so `en` will
-be mostly walking and driving video. The minimum `en` count for M5, and whether
-English items come from other sources, are not decided.
+| Stratum | fine text | small detail | invalid question | none |
+| --- | --- | --- | --- | --- |
+| OmniInteract `zh` | 5/7 | 2/2 | 0/2 | 19/29 |
+| StreamArena `en` | 1/11 | 1/11 | 0/2 | 5/14 |
+| StreamArena `zh` | 1/2 | 0/2 | - | 11/16 |
+| StreamArena `zh+en` | 4/4 | 0/1 | 1/1 | 13/14 |
+| All | 11/24 | 3/16 | 1/5 | 48/73 |
+
+- Small detail is the strongest predictor of failure (3 of 16), more than fine
+  text (11 of 24), whose OmniInteract and `zh+en` items mostly pass.
+- English fails in every category: 5 of 14 even without fine text or small
+  detail.
+
+**The evidence windows checked out.** In a first pass, 10 items were marked
+as not showing the answer at all. In the streamed frames, 8 do show it, but
+small or briefly (for example the fare card in a bus window, "monimo" on a
+billboard, flags in a Canvas thumbnail grid). The other 2 are invalid questions
+(a share price on a given date; which numeral a gesture resembles). No window
+was found to miss its evidence. The source videos had been deleted, so frames
+outside the windows were not checked.
+
+**The text-only LLM tag does not work.** Against the hand `fine_text` labels,
+the `fine_text` prompt (v1, question + answer + evidence transcript) finds 4 of
+24 (recall 0.17, precision 0.33, κ 0.10). It misses even spreadsheet cells
+(`sa-Yo7ellmlH4Q-6`, `-8`) and a GitHub star count (`sa-j_ZPV10bu54-18`). The
+labels follow apparent text size, which the question text does not show:
+small brand names and price tags were labelled fine text. `pick` skips
+candidates the tag flags (from M5; M3 and M4 candidates have no flag). Whether
+to keep that, or replace the tag with a check on the frames that could also
+catch small detail, is **open**.
+
+**Open:** the minimum `en` count for M5, and whether English items come from
+other sources.
 
 ## M4 build (2026-11-26)
 
@@ -765,13 +787,15 @@ python -m benchmarks.av_fd_longmem set-plans --set m4 --source omniinteract --as
 The OmniInteract sample is prefix-stable, so `--n 100` contains the M3
 candidates and reuses their cached replies.
 
-Fine-text labels (§5), with the LLM up for the translation columns:
+Item categories (§5), with the LLM up for the translation columns. The
+labels used are `labels/m4-fine-text-categories.csv`, merged from two hand
+passes with the reassignments in §5.
 
 ```bash
 python -m benchmarks.av_fd_longmem fine-text-sheet --set m4 --llm-url http://127.0.0.1:8200
-# fill the fine_text column (yes/no) in <dataset-root>/labels/m4-fine-text.csv, then:
-python -m benchmarks.av_fd_longmem score m4-validity-gpu0 m4-validity-gpu1 --asr-device cuda:0 \
-  --llm-url http://127.0.0.1:8200 --fine-text-labels ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text.csv
+# fill the category column (fine_text, small_detail, invalid_question, none), then:
+python -m benchmarks.av_fd_longmem score m4-validity-gpu0 m4-validity-gpu1 --asr-device cuda:1 \
+  --llm-url http://127.0.0.1:8200 --item-categories ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text-categories.csv
 ```
 
 ### Rule changes (Euan, 2026-11-26)

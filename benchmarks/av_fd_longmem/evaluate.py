@@ -23,9 +23,9 @@ benchmark's final score; from M6 it is only a column that flags judge disagreeme
 
 Each summary row shows the spoken query. With a ``translate`` callable, every
 query, reply and answer that contains Chinese also gets an English translation
-under it (display only; no verdict reads it). With hand ``fine_text_labels``
-(``fine_text.read_labels``), the summary adds G=0 accuracy per stratum for
-fine-text vs other items; nothing is excluded.
+under it (display only; no verdict reads it). With hand ``item_categories``
+(``fine_text.read_categories``), the summary adds G=0 accuracy per stratum and
+category; nothing is excluded.
 
 External dependencies: funasr and transformers Whisper (ASR channel); zhconv.
 """
@@ -38,7 +38,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from benchmarks.av_fd_longmem.asr import SAMPLE_RATE, BilingualTranscriber, read_audio_f32
-from benchmarks.av_fd_longmem.fine_text import g0_breakdown, has_han
+from benchmarks.av_fd_longmem.fine_text import CATEGORIES, g0_breakdown, has_han
 from benchmarks.av_fd_longmem.residency import TraceRejectedError, load_session_trace, probe_residency
 from benchmarks.av_fd_longmem.schema import Item, SessionPlan, read_json, read_jsonl
 from benchmarks.av_fd_longmem.score import TimedText, judge_probe, transcript_chunks, verdict_rows
@@ -91,7 +91,7 @@ def evaluate_run(
     asr: BilingualTranscriber,
     llm_match: LlmMatch | None = None,
     translate: Translate | None = None,
-    fine_text_labels: dict[str, bool] | None = None,
+    item_categories: dict[str, str] | None = None,
 ) -> list[dict[str, object]]:
     run_dir = dataset_root / "runs" / run_id
     items_by_set: dict[str, dict[str, Item]] = {}
@@ -172,7 +172,7 @@ def evaluate_run(
     (run_dir / "labels.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in labels))
     (run_dir / "verdicts.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in verdicts))
     (run_dir / "summary.md").write_text(
-        _summary_markdown(run_id, rows, llm_primary=llm_match is not None, fine_text_labels=fine_text_labels),
+        _summary_markdown(run_id, rows, llm_primary=llm_match is not None, item_categories=item_categories),
         encoding="utf-8",
     )
     return rows
@@ -206,21 +206,22 @@ def _disagreements(rows: list[dict[str, object]]) -> list[str]:
     return lines
 
 
-def _fine_text_section(rows: list[dict[str, object]], labels: dict[str, bool]) -> list[str]:
+def _categories_section(rows: list[dict[str, object]], categories: dict[str, str]) -> list[str]:
     def cell(counts: list[int]) -> str:
         return f"{counts[0]} / {counts[1]}" if counts[1] else "-"
 
+    columns = (*CATEGORIES, "unlabelled")
     return [
         "",
-        "## G=0 by fine on-screen text (hand labels)",
+        "## G=0 by item category (hand labels)",
         "",
-        "Correct G=0 controls out of total. Nothing is excluded; the labels are blind to the results.",
+        "Correct G=0 controls out of total. Nothing is excluded here.",
         "",
-        "| stratum | fine text | other | unlabelled |",
-        "|---|---|---|---|",
+        "| stratum | " + " | ".join(c.replace("_", " ") for c in columns) + " |",
+        "|---|" + "---|" * len(columns),
         *(
-            f"| {r['stratum']} | {cell(r['fine_text'])} | {cell(r['other'])} | {cell(r['unlabelled'])} |"
-            for r in g0_breakdown(rows, labels)
+            f"| {stratum} | " + " | ".join(cell(counts[c]) for c in columns) + " |"
+            for stratum, counts in g0_breakdown(rows, categories).items()
         ),
     ]
 
@@ -230,7 +231,7 @@ def _summary_markdown(
     rows: list[dict[str, object]],
     *,
     llm_primary: bool,
-    fine_text_labels: dict[str, bool] | None = None,
+    item_categories: dict[str, str] | None = None,
 ) -> str:
     primary = (
         "Primary verdict: LLM match (uncalibrated). Key-token verdicts are secondary."
@@ -257,8 +258,8 @@ def _summary_markdown(
             f"{row['transcript']} / {row['asr']} | {row['rehearsed']} | {_texts(row)} |"
         )
     scored = [row for row in rows if "skipped" not in row]
-    if fine_text_labels is not None:
-        lines += _fine_text_section(scored, fine_text_labels)
+    if item_categories is not None:
+        lines += _categories_section(scored, item_categories)
     disagreements = _disagreements(scored)
     if disagreements:
         lines += [

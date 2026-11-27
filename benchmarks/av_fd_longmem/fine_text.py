@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fine on-screen text as a reported stratum: the hand-labelling sheet, its labels and the G=0 breakdown.
+"""Hand item categories as a reported stratum: the labelling sheet, its labels and the G=0 breakdown.
 
-An item is fine text when its answer must be read from small or dense on-screen text
-(spreadsheet cells, document or code text, software UI, slide body text, small print)
-and is not spoken in the evidence. Large signs, shop price tags, brand names on packaging,
-titles and captions are not. The property is specific to the 640 px stream render
-(``materialise.ENCODE_SETTINGS``): a higher-resolution render may re-admit these items.
+Each item gets one category (``CATEGORIES``):
 
-M4 excludes nothing: its items are labelled by hand, blind to their results, and the
-score summary reports G=0 accuracy for fine-text vs other items per stratum. From M5 the
-LLM tag (``annotate.fine_text``) skips flagged candidates at pick time; the M4 labels
-calibrate that tag (decision 2026-11-27).
+- ``fine_text``: the answer must be read from small or dense on-screen text (spreadsheet
+  cells, document or code text, software UI, slide body text, small print, distant signs)
+  and is not spoken in the evidence.
+- ``small_detail``: the answer is shown, but too small or brief to make out, and is not
+  text of that kind (flags in a thumbnail, a count of small objects, an object at the frame edge).
+- ``invalid_question``: the question cannot be answered from memory of the evidence
+  (outside knowledge, arithmetic, a subjective or degenerate question).
+- ``none``: none of these.
+
+The first two are specific to the 640 px stream render (``materialise.ENCODE_SETTINGS``):
+a higher-resolution render may re-admit those items. The score summary reports G=0
+accuracy per stratum and category and excludes nothing; ``invalid_question`` items are
+to be left out of the retention grid. From M5 the LLM tag (``annotate.fine_text``) skips
+flagged candidates at pick time; the M4 ``fine_text`` labels calibrate that tag
+(decisions 2026-11-27).
 
 Design: README "Decisions for M4 onwards" §5.
 External dependencies: none (translations come from the caller).
@@ -26,7 +33,9 @@ from pathlib import Path
 
 from benchmarks.av_fd_longmem.schema import Item, read_jsonl
 
-#: The sheet's columns, in order. ``fine_text`` and ``note`` are left blank for the labeller.
+CATEGORIES = ("fine_text", "small_detail", "invalid_question", "none")
+
+#: The sheet's columns, in order. ``category`` and ``note`` are left blank for the labeller.
 SHEET_FIELDS = [
     "item_id",
     "source",
@@ -38,12 +47,9 @@ SHEET_FIELDS = [
     "answer_en",
     "evidence_transcript",
     "evidence_transcript_en",
-    "fine_text",
+    "category",
     "note",
 ]
-
-_YES = {"y", "yes", "true", "1"}
-_NO = {"n", "no", "false", "0"}
 
 
 def sheet_rows(dataset_root: Path, set_name: str, translate: Callable[[str], str]) -> list[dict[str, str]]:
@@ -80,7 +86,7 @@ def sheet_rows(dataset_root: Path, set_name: str, translate: Callable[[str], str
                     "answer_en": english(item.answer),
                     "evidence_transcript": transcript,
                     "evidence_transcript_en": english(transcript),
-                    "fine_text": "",
+                    "category": "",
                     "note": "",
                 }
             )
@@ -103,22 +109,25 @@ def write_sheet(path: Path, rows: list[dict[str, str]]) -> None:
         writer.writerows(rows)
 
 
-def read_labels(path: Path) -> dict[str, bool]:
-    """Item id -> fine text, from a filled sheet. Blank labels are left out; any other value raises."""
-    labels = {}
+def read_categories(path: Path) -> dict[str, str]:
+    """Item id -> category, from a filled sheet's ``item_id`` and ``category`` columns.
+
+    Blank categories are left out; a value outside ``CATEGORIES`` raises.
+    """
+    categories = {}
     with path.open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
-            value = row["fine_text"].strip().lower()
+            value = row["category"].strip()
             if not value:
                 continue
-            if value not in _YES | _NO:
-                raise ValueError(f"{path}: {row['item_id']}: fine_text {row['fine_text']!r} is not yes/no")
-            labels[row["item_id"]] = value in _YES
-    return labels
+            if value not in CATEGORIES:
+                raise ValueError(f"{path}: {row['item_id']}: category {value!r} is not one of {CATEGORIES}")
+            categories[row["item_id"]] = value
+    return categories
 
 
-def g0_breakdown(rows: list[dict[str, object]], labels: dict[str, bool]) -> list[dict[str, object]]:
-    """Per stratum, G=0 controls correct out of total for fine-text, other and unlabelled items.
+def g0_breakdown(rows: list[dict[str, object]], categories: dict[str, str]) -> dict[str, dict[str, list[int]]]:
+    """Stratum -> group -> G=0 controls ``[correct, total]``, for each category and ``unlabelled``.
 
     A control counts as correct on the LLM verdict on the transcript, or on the key-token verdict
     when no LLM verdict was run.
@@ -127,11 +136,11 @@ def g0_breakdown(rows: list[dict[str, object]], labels: dict[str, bool]) -> list
     for row in rows:
         if row.get("kind") != "control_g0":
             continue
-        group = "unlabelled" if row["item_id"] not in labels else "fine_text" if labels[row["item_id"]] else "other"
+        group = categories.get(str(row["item_id"]), "unlabelled")
         llm = row["llm_transcript"]
         correct = llm if llm is not None else row["transcript"] == "correct"
         stratum = f"{row['source']} {row['stratum']}"
-        counts = table.setdefault(stratum, {g: [0, 0] for g in ("fine_text", "other", "unlabelled")})
+        counts = table.setdefault(stratum, {g: [0, 0] for g in (*CATEGORIES, "unlabelled")})
         counts[group][0] += bool(correct)
         counts[group][1] += 1
-    return [{"stratum": stratum, **counts} for stratum, counts in sorted(table.items())]
+    return dict(sorted(table.items()))
