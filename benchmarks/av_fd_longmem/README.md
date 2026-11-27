@@ -320,8 +320,11 @@ evicted (decision, 2026-11-25).
 
 The pilot's `omniinteract/{items,filler}.jsonl` are left untouched. An item set
 lives in `<source>/sets/<set>/`, its plans in `plans/<set>/`. Clips share
-`<source>/clips/`, keyed by item or filler id, and item ids must be unique
-across every set: `score` refuses duplicates.
+`<source>/clips/`, keyed by item or filler id. `set-items` therefore refuses an
+item id that the pilot or another set already uses (M3 and M4 share 9 ids from
+before this check, and the M4 build overwrote their M3 clips). `score` reads a
+plan's items from the pilot and the plan's own set only, and refuses an id
+defined twice within that scope.
 
 ### Models
 

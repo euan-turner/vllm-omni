@@ -8,7 +8,9 @@ channels (``verdicts.jsonl``): the model's output text (``wav_transcript.json``)
 and ASR of ``output.wav`` over each answer window (Paraformer-zh for zh items,
 Whisper-large-v3 for en items). ``summary.md``
 lists one row per probe, with the plan kind. Sessions with an epoch change or a
-rejected trace are reported and skipped.
+rejected trace are reported and skipped. A plan in ``plans/<set>/`` is scored against
+the pilot items and that set's items only, since another set may define the same id
+differently.
 
 With an ``llm_match`` callable, each non-silent reply also gets an LLM verdict
 (``annotate.answers_match``). From M4 that verdict is the primary one and the
@@ -35,20 +37,25 @@ from benchmarks.av_fd_longmem.schema import Item, SessionPlan, read_json, read_j
 from benchmarks.av_fd_longmem.score import TimedText, judge_probe, transcript_chunks, verdict_rows
 
 
-def _plan_for(session: dict[str, object], dataset_root: Path) -> SessionPlan:
+def _plan_path(session: dict[str, object], dataset_root: Path) -> Path:
+    """The session's plan file, ``plans/<set>/<plan_id>.json``."""
     recorded = session.get("plan_path")
     if isinstance(recorded, str) and Path(recorded).exists():
-        return read_json(Path(recorded), SessionPlan)
+        return Path(recorded)
     matches = sorted((dataset_root / "plans").glob(f"*/{session['plan_id']}.json"))
     if len(matches) != 1:
         raise FileNotFoundError(f"plan {session['plan_id']} not found under {dataset_root / 'plans'}")
-    return read_json(matches[0], SessionPlan)
+    return matches[0]
 
 
-def _items(dataset_root: Path) -> dict[str, Item]:
-    """Every item of every source and item set; an id defined twice is an error."""
+def _items(dataset_root: Path, set_name: str) -> dict[str, Item]:
+    """The items a plan of ``set_name`` can probe: the pilot items and that set's items, across both sources.
+
+    Different sets may reuse an item id with a different definition; within this scope an id defined
+    twice is an error.
+    """
     items: dict[str, Item] = {}
-    for path in sorted([*dataset_root.glob("*/items.jsonl"), *dataset_root.glob("*/sets/*/items.jsonl")]):
+    for path in sorted([*dataset_root.glob("*/items.jsonl"), *dataset_root.glob(f"*/sets/{set_name}/items.jsonl")]):
         for item in read_jsonl(path, Item):
             if item.item_id in items:
                 raise ValueError(f"item {item.item_id} is defined twice (again in {path})")
@@ -64,7 +71,7 @@ def evaluate_run(
     dataset_root: Path, run_id: str, *, asr: BilingualTranscriber, llm_match: LlmMatch | None = None
 ) -> list[dict[str, object]]:
     run_dir = dataset_root / "runs" / run_id
-    items = _items(dataset_root)
+    items_by_set: dict[str, dict[str, Item]] = {}
     labels: list[dict[str, object]] = []
     verdicts: list[dict[str, object]] = []
     rows: list[dict[str, object]] = []
@@ -76,7 +83,12 @@ def evaluate_run(
                 {"plan_id": session["plan_id"], "skipped": "failed" if not session["success"] else "epoch_changed"}
             )
             continue
-        plan = _plan_for(session, dataset_root)
+        plan_path = _plan_path(session, dataset_root)
+        plan = read_json(plan_path, SessionPlan)
+        set_name = plan_path.parent.name
+        if set_name not in items_by_set:
+            items_by_set[set_name] = _items(dataset_root, set_name)
+        items = items_by_set[set_name]
         try:
             records = load_session_trace(run_dir / "trace", str(session["session_id"]))
         except TraceRejectedError as exc:

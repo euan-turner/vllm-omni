@@ -8,6 +8,7 @@ External dependencies: none (the chat server is faked).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from benchmarks.av_fd_longmem.build import (
     VLM_MAX_FRAMES,
     SetPaths,
     _window_leak,
+    check_item_ids_unused,
     item_plans,
     item_pool,
     pick,
@@ -424,15 +426,39 @@ def test_item_plans_share_one_filler_order_across_lags() -> None:
     assert len({plan.plan_id for plan in plans}) == len(plans)
 
 
-def test_items_reads_item_sets_and_rejects_duplicate_ids(tmp_path: Path) -> None:
+def test_items_reads_the_pilot_and_only_the_named_set(tmp_path: Path) -> None:
     write_jsonl(tmp_path / "omniinteract" / "items.jsonl", [_item("pilot")])
-    write_jsonl(tmp_path / "omniinteract" / "sets" / "m3" / "items.jsonl", [_item("m3")])
+    write_jsonl(tmp_path / "omniinteract" / "sets" / "m3" / "items.jsonl", [_item("m3"), _item("shared")])
+    write_jsonl(
+        tmp_path / "omniinteract" / "sets" / "m4" / "items.jsonl", [replace(_item("shared"), answer="m4 answer")]
+    )
 
-    assert set(_items(tmp_path)) == {"pilot", "m3"}
+    assert set(_items(tmp_path, "m3")) == {"pilot", "m3", "shared"}
+    assert _items(tmp_path, "m3")["shared"].answer == "a"
+    assert set(_items(tmp_path, "m4")) == {"pilot", "shared"}
+    assert _items(tmp_path, "m4")["shared"].answer == "m4 answer"
+    assert set(_items(tmp_path, "pilot")) == {"pilot"}
 
+
+def test_items_rejects_an_id_defined_twice_within_a_set_scope(tmp_path: Path) -> None:
+    write_jsonl(tmp_path / "omniinteract" / "items.jsonl", [_item("pilot")])
     write_jsonl(tmp_path / "streamarena" / "sets" / "m3" / "items.jsonl", [_item("pilot")])
+
     with pytest.raises(ValueError, match="defined twice"):
-        _items(tmp_path)
+        _items(tmp_path, "m3")
+    assert set(_items(tmp_path, "m4")) == {"pilot"}
+
+
+def test_check_item_ids_unused_refuses_ids_of_the_pilot_or_another_set(tmp_path: Path) -> None:
+    write_jsonl(tmp_path / "omniinteract" / "items.jsonl", [_item("pilot")])
+    write_jsonl(tmp_path / "streamarena" / "sets" / "m3" / "items.jsonl", [_item("m3")])
+    write_jsonl(tmp_path / "omniinteract" / "sets" / "m4" / "items.jsonl", [_item("rebuilt")])
+    paths = SetPaths(out_root=tmp_path, source="omniinteract", set_name="m4")
+
+    check_item_ids_unused(paths, ["new", "rebuilt"])
+    for taken in ("pilot", "m3"):
+        with pytest.raises(ValueError, match=f"{taken} \\("):
+            check_item_ids_unused(paths, ["new", taken])
 
 
 def test_transcript_quote_cer_accepts_near_miss_asr_but_not_invented_quotes() -> None:

@@ -19,7 +19,9 @@ Stages, each resumable (LLM/VLM calls are cached, clips are cut deterministicall
 2. ``build_items``: picks ``n`` candidates, grounded first (StreamArena: quotas per stratum
    ``zh``, ``en``, ``zh+en``), speaks their queries (TTS), lays each over a backdrop
    checked for visual leakage (its audio is muted, so only the query is heard) and writes
-   ``items.jsonl`` and the set's ``filler.jsonl``.
+   ``items.jsonl`` and the set's ``filler.jsonl``. It refuses an item id that the pilot
+   or another set already uses, before any clip is cut: clips are shared across sets
+   and keyed by item id, so a reused id would overwrite the other set's clips.
 3. ``build_plans``: per item, a G=0 control, its blind control and both modality
    ablations (context window, 60 units), and single-probe retention plans
    (basic window). Every filler clip an item's plans play is checked for leakage
@@ -504,6 +506,22 @@ def item_pool(item: Item, filler: Sequence[FillerClip], *, exclude: set[str]) ->
     return eligible
 
 
+def check_item_ids_unused(paths: SetPaths, item_ids: Sequence[str]) -> None:
+    """Raise if any of ``item_ids`` is already an item of the pilot or of another set, in either source."""
+    taken: dict[str, Path] = {}
+    for path in sorted([*paths.out_root.glob("*/items.jsonl"), *paths.out_root.glob("*/sets/*/items.jsonl")]):
+        if path.parent.parent.name == "sets" and path.parent.name == paths.set_name:
+            continue
+        for item in read_jsonl(path, Item):
+            taken.setdefault(item.item_id, path)
+    clashes = sorted(set(item_ids) & taken.keys())
+    if clashes:
+        raise ValueError(
+            f"set {paths.set_name}: item ids already used by another set (clips are keyed by item id): "
+            + ", ".join(f"{item_id} ({paths.rel(taken[item_id])})" for item_id in clashes)
+        )
+
+
 def build_items(
     paths: SetPaths,
     candidates: Sequence[dict[str, Any]],
@@ -515,8 +533,10 @@ def build_items(
 ) -> tuple[list[Item], list[FillerClip]]:
     """Spoken queries over leakage-checked backdrops.
 
-    Writes ``items.jsonl``, ``filler.jsonl`` and ``backdrops.jsonl``.
+    Writes ``items.jsonl``, ``filler.jsonl`` and ``backdrops.jsonl``. Raises before any TTS call or
+    clip cut if a candidate's item id is already used by the pilot or another set.
     """
+    check_item_ids_unused(paths, [candidate["item_id"] for candidate in candidates])
     if paths.source == "omniinteract":
         assert data_root is not None
         filler = omniinteract_filler(paths, data_root, {c["source_clip"] for c in candidates})
