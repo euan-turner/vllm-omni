@@ -24,10 +24,8 @@ benchmark's final score; from M6 it is only a column that flags judge disagreeme
 
 Each summary row shows the spoken query. With a ``translate`` callable, every
 query, reply and answer that contains Chinese also gets an English translation
-under it (display only; no verdict reads it). With a ``judge`` (``judge.py``), each
-probe also gets the M5 judge's verdict per channel and the spoken verdict, which then
-leads the summary; probes the spoken rule cannot settle are listed for listening.
-``probes.jsonl`` holds every summary row. With hand ``item_categories``
+under it (display only; no verdict reads it). ``probes.jsonl`` holds every summary
+row; the M5 judge reads it (``m5.judge_runs``). With hand ``item_categories``
 (``fine_text.read_categories``), the summary adds G=0 accuracy per stratum and
 category; nothing is excluded.
 
@@ -44,7 +42,6 @@ from pathlib import Path
 
 from benchmarks.av_fd_longmem.asr import SAMPLE_RATE, BilingualTranscriber, read_audio_f32
 from benchmarks.av_fd_longmem.fine_text import CATEGORIES, g0_breakdown, has_han
-from benchmarks.av_fd_longmem.judge import ChannelJudge, channel_verdict, spoken_verdict
 from benchmarks.av_fd_longmem.residency import TraceRejectedError, load_session_trace, probe_residency
 from benchmarks.av_fd_longmem.schema import Item, SessionPlan, read_json, read_jsonl
 from benchmarks.av_fd_longmem.score import TimedText, judge_probe, transcript_chunks, verdict_rows
@@ -105,11 +102,7 @@ def evaluate_run(
     llm_match: LlmMatch | None = None,
     translate: Translate | None = None,
     item_categories: dict[str, str] | None = None,
-    judge: ChannelJudge | None = None,
-    judge_tau: float | None = None,
 ) -> list[dict[str, object]]:
-    if judge is not None and judge_tau is None:
-        raise ValueError("the judge needs judge_tau (the text-to-ASR CER bound of the spoken rule)")
     run_dir = dataset_root / "runs" / run_id
     items_by_set: dict[str, dict[str, Item]] = {}
     labels: list[dict[str, object]] = []
@@ -153,22 +146,6 @@ def evaluate_run(
                 verdict.channel: (llm_match(item, verdict.reply) if llm_match and verdict.reply.strip() else None)
                 for verdict in (by_text, by_audio)
             }
-            judged: dict[str, object] = {}
-            if judge is not None and judge_tau is not None:
-                by_channel = {
-                    v.channel: channel_verdict(judge, item.query_text, item.answer, v.reply)
-                    for v in (by_text, by_audio)
-                }
-                spoken = spoken_verdict(
-                    by_text.reply, by_channel["transcript"], by_audio.reply, by_channel["asr"], tau=judge_tau
-                )
-                judged = {
-                    "judge_transcript": by_channel["transcript"],
-                    "judge_asr": by_channel["asr"],
-                    "spoken": spoken.verdict,
-                    "spoken_rule": spoken.rule,
-                    "text_asr_cer": spoken.text_asr_cer,
-                }
             for verdict in verdict_rows([by_text, by_audio]):
                 verdicts.append(
                     {
@@ -178,7 +155,6 @@ def evaluate_run(
                         "gap_chunks": probe.gap_chunks,
                         **verdict,
                         "llm_match": llm[verdict["channel"]],
-                        **({"judge": judged[f"judge_{verdict['channel']}"]} if judged else {}),
                     }
                 )
             rows.append(
@@ -200,7 +176,6 @@ def evaluate_run(
                     "reply": by_text.reply,
                     "asr_reply": by_audio.reply,
                     "answer": item.answer,
-                    **judged,
                     "translations": _translations(
                         {"query": item.query_text, "reply": by_text.reply, "answer": item.answer}, translate
                     ),
@@ -210,9 +185,7 @@ def evaluate_run(
     (run_dir / "verdicts.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in verdicts))
     (run_dir / "probes.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
     (run_dir / "summary.md").write_text(
-        _summary_markdown(
-            run_id, rows, llm_primary=llm_match is not None, item_categories=item_categories, judged=judge is not None
-        ),
+        _summary_markdown(run_id, rows, llm_primary=llm_match is not None, item_categories=item_categories),
         encoding="utf-8",
     )
     return rows
@@ -272,49 +245,33 @@ def _summary_markdown(
     *,
     llm_primary: bool,
     item_categories: dict[str, str] | None = None,
-    judged: bool = False,
 ) -> str:
     primary = (
-        "Primary verdict: spoken, from the M5 judge by the fixed rule (README Decisions §7)."
-        if judged
-        else "Primary verdict: LLM match (uncalibrated). Key-token verdicts are secondary."
+        "Primary verdict: LLM match (uncalibrated). Key-token verdicts are secondary."
         if llm_primary
         else "Primary verdict: key-token (no LLM match was run)."
     )
-    judge_header = "| judge (transcript / asr) | spoken " if judged else ""
     lines = [
         f"# {run_id}",
         "",
         primary,
         "",
         "| plan | kind | item | gap | residency | evicted frac "
-        + judge_header
-        + "| llm (transcript / asr) | key-token (transcript / asr) | rehearsed | query | reply | answer |",
-        "|---|---|---|---|---|---|" + ("---|---|" if judged else "") + "---|---|---|---|---|---|",
+        "| llm (transcript / asr) | key-token (transcript / asr) | rehearsed | query | reply | answer |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         if "skipped" in row:
-            lines.append(f"| {row['plan_id']} | skipped: {row['skipped']} |||||||||||" + ("||" if judged else ""))
+            lines.append(f"| {row['plan_id']} | skipped: {row['skipped']} |||||||||||")
             continue
         frac = row["evicted_frac"]
-        judge_cells = f"{row['judge_transcript']} / {row['judge_asr']} | {row['spoken']} | " if judged else ""
         lines.append(
             f"| {row['plan_id']} | {row['kind']} | {row['item_id']} | {row['gap']} | {row['residency']} | "
-            f"{'' if frac is None else f'{frac:.2f}'} | {judge_cells}"
+            f"{'' if frac is None else f'{frac:.2f}'} | "
             f"{_llm(row['llm_transcript'])} / {_llm(row['llm_asr'])} | "
             f"{row['transcript']} / {row['asr']} | {row['rehearsed']} | {_texts(row)} |"
         )
     scored = [row for row in rows if "skipped" not in row]
-    listen = [row for row in scored if row.get("spoken") == "listen"]
-    if listen:
-        lines += [
-            "",
-            "## Spoken verdict needs listening (text correct, CER above tau)",
-            "",
-            "| plan | CER | query | reply | answer |",
-            "|---|---|---|---|---|",
-            *(f"| {row['plan_id']} | {row['text_asr_cer']:.2f} | {_texts(row)} |" for row in listen),
-        ]
     if item_categories is not None:
         lines += _categories_section(scored, item_categories)
     disagreements = _disagreements(scored)

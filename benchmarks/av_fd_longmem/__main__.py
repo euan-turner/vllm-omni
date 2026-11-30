@@ -20,6 +20,10 @@ Stages:
 - ``set-plans``: leakage-checked control, ablation and retention plans for an item set (needs a VLM server).
 - ``grid-plans``: retention plans only, for listed items of a set whose controls already ran (needs LLM and VLM).
 - ``render-preview``: one plan rendered to an mp4, exactly as streamed, for checking by eye and ear.
+- ``m5-split``: the fixed item-level dev/test split of scored runs for judge calibration.
+- ``m5-sheet``: a blind text-labelling page for one side of the split.
+- ``m5-judge``: the M5 judge over scored runs' ``probes.jsonl`` (needs an LLM server; can run on another machine).
+- ``m5-eval``: M5 judges against the human labels of one side of the split (kappa, out-of-window false positives).
 
 External dependencies: see each stage's module.
 """
@@ -30,10 +34,12 @@ import argparse
 import asyncio
 import json
 import time
+from collections import Counter
 from pathlib import Path
 
 DEFAULT_DATASET_ROOT = Path("~/Documents/datasets/av_fd_longmem").expanduser()
 REPO_ROOT = Path(__file__).resolve().parents[2]
+VERDICT_COLUMNS = ("correct", "review", "partial", "abstained", "hallucinated", "silent")
 
 
 def _build_pilot(args: argparse.Namespace) -> int:
@@ -110,15 +116,6 @@ def _score(args: argparse.Namespace) -> int:
         def translate(text: str) -> str:
             return str(translate_zh_en(chat, text).output["en"])
 
-    judge = None
-    if args.judge_tau is not None:
-        if not args.llm_url:
-            raise SystemExit("--judge-tau needs --llm-url (the judge runs on the LLM)")
-        from benchmarks.av_fd_longmem.annotate import judge_answer
-
-        def judge(question: str, reference: str, reply: str) -> str:
-            return str(judge_answer(chat, question, reference, reply).output["verdict"])
-
     categories = None
     if args.item_categories:
         from benchmarks.av_fd_longmem.fine_text import read_categories
@@ -132,10 +129,93 @@ def _score(args: argparse.Namespace) -> int:
             llm_match=llm_match,
             translate=translate,
             item_categories=categories,
-            judge=judge,
-            judge_tau=args.judge_tau,
         )
         print((args.dataset_root / "runs" / run_id / "summary.md").read_text(encoding="utf-8"))
+    return 0
+
+
+def _m5_split(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.m5 import read_probes, split_items
+
+    out = args.out or args.dataset_root / "labels" / "m5-split.json"
+    if out.exists():
+        raise SystemExit(f"{out} exists: the split is fixed once made")
+    split = split_items(read_probes(args.dataset_root, args.run_ids), dev_fraction=args.dev_fraction, seed=args.seed)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(split, indent=1) + "\n", encoding="utf-8")
+    print(f"dev {len(split['dev'])} items, test {len(split['test'])} items: {split['strata']}")
+    return 0
+
+
+def _m5_sheet(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.m5 import read_probes, write_sheet
+
+    split_path = args.split or args.dataset_root / "labels" / "m5-split.json"
+    split = json.loads(split_path.read_text(encoding="utf-8"))
+    count = write_sheet(read_probes(args.dataset_root, args.run_ids), split, args.part, args.out, args.key)
+    print(f"{count} probes in {args.out / 'index.html'}; key in {args.key}")
+    return 0
+
+
+def _m5_judge(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.annotate import JUDGE_ANSWER, judge_answer
+    from benchmarks.av_fd_longmem.llm import CachedChat, ChatModel
+    from benchmarks.av_fd_longmem.m5 import judge_runs
+
+    chat = CachedChat(ChatModel(args.llm_url, args.model, args.revision), args.dataset_root / "cache" / "llm")
+
+    def judge(question: str, reference: str, reply: str) -> str:
+        return str(judge_answer(chat, question, reference, reply).output["verdict"])
+
+    label = args.label or args.model.replace("/", "--")
+    provenance = {
+        "judge_model": args.model,
+        "judge_revision": args.revision,
+        "judge_prompt": f"{JUDGE_ANSWER.prompt_id}@v{JUDGE_ANSWER.version}",
+    }
+    for run_id, rows in judge_runs(args.dataset_root, args.run_ids, judge, label=label, provenance=provenance).items():
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[str(row["verdict"])] = counts.get(str(row["verdict"]), 0) + 1
+        print(f"{run_id}: {len(rows)} probes {dict(sorted(counts.items()))} -> judge/{label}.jsonl")
+    return 0
+
+
+def _m5_eval(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.m5 import compare_judges, evaluate_judge, read_judge, read_labels
+
+    labels_dir = args.dataset_root / "labels"
+    human = read_labels(
+        args.labels or labels_dir / f"m5-{args.part}-labels.csv",
+        args.key or labels_dir / "m5-keys" / f"{args.part}.jsonl",
+    )
+    judges = {label: read_judge(args.dataset_root, args.run_ids, label) for label in args.judges}
+    print(f"## M5 {args.part}: {len(human)} labelled probes {dict(sorted(Counter(human.values()).items()))}\n")
+    print("| Judge | Probes | kappa | Agreement | FP | FN | Out-of-window FP | FP upper (95%) | Review |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    results = {label: evaluate_judge(human, judged) for label, judged in judges.items()}
+    for label, r in results.items():
+        print(
+            f"| {label} | {r['probes']} | {r['kappa']:.3f} | {r['agreement']:.3f} | {r['false_positives']} "
+            f"| {r['false_negatives']} | {len(r['out_of_window_false_positives'])}/{r['out_of_window']} "
+            f"| {r['out_of_window_fp_upper']:.1%} | {r['review_rate']:.1%} |"
+        )
+    for label, r in results.items():
+        print(f"\n### {label}\n\nOut-of-window false positives: {r['out_of_window_false_positives'] or 'none'}\n")
+        print("| Human \\ judge | " + " | ".join(VERDICT_COLUMNS) + " |")
+        print("| --- |" + " --- |" * len(VERDICT_COLUMNS))
+        for human_label in sorted({h for h, _ in r["confusion"]}):
+            cells = [str(r["confusion"].get((human_label, v), 0)) for v in VERDICT_COLUMNS]
+            print(f"| {human_label} | " + " | ".join(cells) + " |")
+    labels = list(judges)
+    if len(labels) > 1:
+        print("\n### Paired (exact McNemar on probes judged right)\n")
+        print("| First | Second | Only first right | Only second right | p |")
+        print("| --- | --- | --- | --- | --- |")
+        for i, first in enumerate(labels):
+            for second in labels[i + 1 :]:
+                c = compare_judges(human, judges[first], judges[second])
+                print(f"| {first} | {second} | {c['only_first']} | {c['only_second']} | {c['p']:.3f} |")
     return 0
 
 
@@ -427,11 +507,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Filled fine-text-sheet CSV (item_id, category): adds G=0 per stratum and item category.",
     )
-    score.add_argument(
-        "--judge-tau",
-        type=float,
-        help="Run the M5 judge (needs --llm-url): the text-to-ASR CER bound of the spoken rule (README §7).",
-    )
     score.set_defaults(handler=_score)
 
     sheet = stages.add_parser(
@@ -519,6 +594,37 @@ def main(argv: list[str] | None = None) -> int:
     preview.add_argument("plan", type=Path)
     preview.add_argument("--out", type=Path, required=True)
     preview.set_defaults(handler=_render_preview)
+
+    m5_split = stages.add_parser("m5-split", help="Fixed item-level dev/test split of scored runs (M5).")
+    m5_split.add_argument("run_ids", nargs="+")
+    m5_split.add_argument("--out", type=Path, help="Default: <dataset-root>/labels/m5-split.json.")
+    m5_split.add_argument("--dev-fraction", type=float, default=0.4)
+    m5_split.add_argument("--seed", type=int, default=0)
+    m5_split.set_defaults(handler=_m5_split)
+
+    m5_sheet = stages.add_parser("m5-sheet", help="Blind text-labelling page for one side of the M5 split.")
+    m5_sheet.add_argument("run_ids", nargs="+")
+    m5_sheet.add_argument("--split", type=Path, help="Default: <dataset-root>/labels/m5-split.json.")
+    m5_sheet.add_argument("--part", choices=("dev", "test"), required=True)
+    m5_sheet.add_argument("--out", type=Path, required=True, help="Folder for index.html (served for labelling).")
+    m5_sheet.add_argument("--key", type=Path, required=True, help="Sheet-id -> plan-id key; keep outside --out.")
+    m5_sheet.set_defaults(handler=_m5_sheet)
+
+    m5_judge = stages.add_parser("m5-judge", help="M5 judge over scored runs' probes.jsonl (needs an LLM server).")
+    m5_judge.add_argument("run_ids", nargs="+")
+    m5_judge.add_argument("--llm-url", required=True)
+    m5_judge.add_argument("--model", required=True, help="Served model name (as the server was started with).")
+    m5_judge.add_argument("--revision", required=True, help="Pinned snapshot of the model (goes in the cache key).")
+    m5_judge.add_argument("--label", help="Output name under runs/<run_id>/judge/ (default: the model name).")
+    m5_judge.set_defaults(handler=_m5_judge)
+
+    m5_eval = stages.add_parser("m5-eval", help="M5 judges against the human labels of one side of the split.")
+    m5_eval.add_argument("run_ids", nargs="+")
+    m5_eval.add_argument("--part", choices=("dev", "test"), required=True)
+    m5_eval.add_argument("--judges", nargs="+", required=True, help="Labels under runs/<run_id>/judge/.")
+    m5_eval.add_argument("--labels", type=Path, help="Default: <dataset-root>/labels/m5-<part>-labels.csv.")
+    m5_eval.add_argument("--key", type=Path, help="Default: <dataset-root>/labels/m5-keys/<part>.jsonl.")
+    m5_eval.set_defaults(handler=_m5_eval)
 
     args = parser.parse_args(argv)
     return args.handler(args)

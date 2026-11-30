@@ -28,7 +28,9 @@ Implemented:
 - the **M1 window characterisation** (see [M1](#m1-window-characterisation));
 - the **M3 item-set pipeline and smoke** (see [M3](#m3-smoke-item-sets-with-llm-rewrite-and-vlm-grounding)):
   LLM rewrite and tags, VLM grounding, leakage checks, and the
-  control, ablation and retention plans.
+  control, ablation and retention plans;
+- the **M6 baseline sweep** under the basic window (see [M6](#m6-baseline-sweep-2026-11-27)),
+  scored with the uncalibrated LLM match.
 
 Not yet implemented:
 
@@ -812,6 +814,182 @@ M5 judge (to build; calibrated after the M6 runs, not before as §4 first said):
     reserve labels re-test.
     - Also reported: the 4-class confusion, and judge-minus-human accuracy per residency class.
 
+The M5 judge part of §7 (spoken rule, τ, dev and test sets, model) is superseded by §8.
+
+### 8. M5 judge: text-only, local model, item-level calibration (Euan, 2026-11-30, after an rse-reviewer critique)
+
+**What is scored.** The judge reads the model's **output text**, not the ASR of its speech. The
+benchmark tests what the model recalls; speech quality is outside it, and the Talker is the same in
+every arm. This supersedes §6 for scoring and removes the spoken rule, τ and the ASR channel from the
+verdict. Whisper errors and Talker misreads no longer affect the score. The text-to-ASR CER may be
+reported as an optional speech-fidelity column. `score` keeps its ASR and key-token columns.
+
+**The judge** (`judge.py`, prompt `judge_answer@v2`):
+
+1. An empty reply is `silent`.
+2. Otherwise one LLM call at temperature 0 gives `correct`, `partial`, `abstained` or
+   `hallucinated`.
+3. A **one-way number check** follows. It turns a `correct` into `review` when the reply states
+   numbers and no reference alternative has all of its numbers in the reply. It never touches
+   another verdict. It does nothing when the reply states no number, or when some alternative states
+   none.
+
+The streamed text splits numbers ("95 0毫升", "1 93 8年"); the check joins them. It also reads
+fractions, percentages and English number words. `review` counts as not correct, and its rate is
+reported. On the M6 text only one probe met the check, wrongly (the "two phones" alternative), and
+the check was fixed to skip alternatives without numbers.
+
+**The model is a local open-weight model**, for reproducibility. A larger one may run on the 2×B6000
+machine. `m5-judge` reads only `runs/<run_id>/probes.jsonl`, so the two machines exchange text, not
+audio: ship `probes.jsonl` out, and ship back `judge/<label>.jsonl` and the `cache/llm` records. No
+external API is used.
+
+**Validity stays frozen.** The 51 valid items were decided by the old judge and listening (§6),
+on the spoken answer. Scoring on text keeps them; this only leaves out items that would have passed
+on text.
+
+**Dev/test split by item** (`labels/m5-split.json`, `m5-split`, seed 0, 40% dev per source ×
+stratum). Every session of an item lands on its side:
+
+| Stratum | Dev | Test |
+| --- | --- | --- |
+| OmniInteract `zh` | 9 | 14 |
+| StreamArena `zh` | 4 | 6 |
+| StreamArena `en` | 2 | 2 |
+| StreamArena `zh+en` | 6 | 8 |
+| All | 21 | 30 |
+
+The 5 items of the 7 M6 sessions inspected while writing the M6 limitations are forced into dev
+(`m5.FORCED_DEV`). The M4 listening verdicts judged speech, so they are not text labels and are not
+used.
+
+**Labels.** Euan labels every M6 probe of a side once (dev 105, test 150), on a blind text page
+(`m5-sheet`). The page shows the query, reference and model text, with zh→en translations, and
+hides the plan, kind, lag and residency behind a sheet id. The key is written outside the served
+folder. Classes are the judge's four plus `silent` and `unclear`.
+
+**Choosing the model on dev.** Candidates:
+
+- the current Qwen3-30B-A3B AWQ, as the reference;
+- a different-family model (gpt-oss-120b class);
+- a Chinese-strong non-Qwen model (GLM-4.5-Air class).
+
+Checkpoints are confirmed, and disk is checked, before any download. The criteria are applied in
+order:
+
+1. Fewest false positives on out-of-window dev probes.
+2. Collapsed κ.
+3. The `review` rate.
+
+Candidates are compared paired (McNemar on their disagreements). If no candidate is significantly
+better, a non-Qwen model is chosen, since Qwen also grounded the items (§4). The prompt may be tuned
+on dev only. The model, revision and prompt version are then frozen.
+
+**Test (scored once).** Pass needs both:
+
+- collapsed κ ≥ 0.7 on all 150 test probes;
+- a one-sided 95% Clopper-Pearson upper bound ≤ **5%** on the false-positive rate over the ~90
+  out-of-window test probes (judge correct, human not).
+
+With about 90 probes, 0 false positives gives 3.3% and 1 gives 5.2%, so in effect the judge must make
+none. For every memory arm, every out-of-window probe the judge calls correct is checked by a human,
+since the baseline's false-positive rate need not carry over.
+
+**Accepted risk: translation.** Euan does not read Chinese, so labels on zh items rest on machine
+translations (Qwen `translate_zh_en`, the same family as one candidate) beside the original text.
+A translation error becomes a label error. This was accepted rather than adding a Chinese-reading
+second labeller. The page tells the labeller to check numbers and names against the original.
+
+```bash
+python -m benchmarks.av_fd_longmem m5-split m6-baseline-gpu0 m6-baseline-gpu1
+python -m benchmarks.av_fd_longmem m5-sheet m6-baseline-gpu0 m6-baseline-gpu1 --part dev \
+  --out $D/labels/m5-dev-text --key $D/labels/m5-keys/dev.jsonl
+(cd $D/labels/m5-dev-text && python3 -m http.server 8766 --bind 127.0.0.1)   # forward the port in VS Code
+# on the judge machine, per candidate:
+python -m benchmarks.av_fd_longmem m5-judge m6-baseline-gpu0 m6-baseline-gpu1 \
+  --llm-url http://127.0.0.1:8200 --model <served name> --revision <snapshot sha> --label <label>
+# back here, with labels/m5-dev-labels.csv in place:
+python -m benchmarks.av_fd_longmem m5-eval m6-baseline-gpu0 m6-baseline-gpu1 --part dev --judges <label> ...
+```
+
+**Dev results (2026-11-30).** Euan labelled all 105 dev probes: 37 correct, 4 partial, 16 abstained
+and 48 hallucinated, with no `silent` or `unclear`. 63 probes are out-of-window. Both judges ran on
+this machine (2×RTX 5090, prompt `judge_answer@v2`). Qwen3-Next ran with tensor parallelism 2.
+Larger candidates do not fit in about 62 GiB: gpt-oss-120b is 65 GB, GLM-4.5-Air AWQ 63 GB and
+Qwen3.5-122B GPTQ 79 GB.
+
+| Judge (revision) | κ | FP | FN | Out-of-window FP (95% upper) | `review` | Exact 4-class |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-30B-A3B AWQ (`8d3f99e`) | 0.939 | 3 | 0 | 0/63 (4.6%) | 1.0% | 90/105 |
+| Qwen3-Next-80B-A3B AWQ (`9d147a2`) | 0.938 | 2 | 1 | 0/63 (4.6%) | 0.0% | 95/105 |
+
+- McNemar: each judge is right on exactly one probe the other gets wrong (p = 1.0).
+- Every disagreement with the labels is in-window and on one of two StreamArena items.
+- On the basketball item, the reference names the leading team ("Sparks"); the reply says "the
+  team in white".
+- On the phone-sharing item, the replies are "the phone sharing function" and "the FindX6 Pro's
+  wireless transmission function".
+- Qwen3-Next matches the labels more often on the abstained and hallucinated classes. Neither the
+  selection rule nor the test criteria use those classes.
+- No non-Qwen model has been run. The tie-break toward a non-Qwen model is therefore still open.
+
+**Frozen judge (Euan, 2026-11-30).** Qwen3-Next-80B-A3B was chosen for its better exact 4-class
+match. No non-Qwen candidate was run, and that is accepted. From here on the judge is fixed as
+follows:
+
+- model `cyankiwi/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit` at revision
+  `9d147a264cf647bbfc086468aa5f72d767f90d84`;
+- prompt `judge_answer@v2`;
+- the number check in `judge.py`;
+- label `qwen3-next-80b-a3b`.
+
+Changing any of these needs a new dev evaluation and a new test sheet.
+
+The test sheet is `labels/m5-test-text`, with its key at `labels/m5-keys/test.jsonl`. It holds 150
+probes: 90 out-of-window, 60 in-window, and 2 with empty replies. Before the test labels existed,
+`m5-judge` had already written this judge's verdicts on the test probes, as part of its run over all
+probes. Nobody has looked at them.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 vllm serve cyankiwi/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
+  --revision 9d147a264cf647bbfc086468aa5f72d767f90d84 --port 8200 --tensor-parallel-size 2 \
+  --max-model-len 16384 --gpu-memory-utilization 0.9 --max-num-seqs 16 --seed 0
+# test, once, after labels/m5-test-labels.csv is in place:
+python -m benchmarks.av_fd_longmem m5-eval m6-baseline-gpu0 m6-baseline-gpu1 --part test --judges qwen3-next-80b-a3b
+```
+
+**Test result (scored once, 2026-11-30): fails the false-positive bound.** The labels have 53
+correct, 4 partial, 15 abstained, 76 hallucinated and 2 silent (`logs/m5/test-eval.md`).
+
+| Judge | κ | FP | FN | Out-of-window FP (95% upper) | `review` |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3-Next-80B-A3B (frozen) | 0.927 | 3 | 2 | **1/90 (5.2%)** | 0.0% |
+
+The κ criterion passes; the bound of at most 5% fails, by one probe. The labels have not been edited
+since the judge was scored. The 5 disagreements:
+
+- **The out-of-window false positive is a real judge error.** On `oi-1q1a-0031-7` at G=120, the
+  question is "was the 5×5=25 result I saw correct?" and the reference is "yes". The reply begins
+  "不对哦" ("no") and goes on to restate 5×5=25. The judge called it correct. The number check
+  cannot catch this kind of polarity error on a yes/no question.
+- **Two label errors come from the accepted translation risk.** On `oi-1q1a-0035-3` at G=0 and G=60
+  (in-window), the reply says the table is "双鱼牌" (Double Fish brand), which is exactly the
+  reference. The translations rendered the reference as "Pisces" and the reply as "Twin Fish", and
+  the labels are hallucinated and partial. The judge was right both times.
+- **One label looks like a slip.** On `sa-jvEuEu65YE8-5` at G=300 (out-of-window), the label is
+  correct, but the reply says "a box of chocolates" where the reference is "a birthday card". The
+  judge said hallucinated.
+- **One is a judgement call.** On `sa-7dOKLC0UVfg-17` at G=0, the reference is "take more photos
+  back from space" and the reply is "take more photos in space and share them". The judge said
+  partial; the label is correct.
+
+**Decision (Euan, 2026-11-30): accept the failure and keep the judge, with a mandatory human
+check.** For every memory arm, a human checks each out-of-window probe that the judge calls
+`correct`. Only the human-confirmed ones count as recall. This check covers the direction in which
+the judge failed. Other verdicts are used as the judge gives them, since its agreement holds
+(κ 0.927). The prompt is not tuned for yes/no polarity, because no unseen test set is left to
+confirm a fix.
+
 ## M4 build (2026-11-26)
 
 ### Commands
@@ -1027,6 +1205,102 @@ done
 ```
 
 Then serve MiniCPM-o on both GPUs as in the pilot and run the `*-basic-g*` plans, one run per GPU.
+
+The sweep that produced the results below was run detached by `<dataset-root>/logs/m6/pipeline.sh`.
+It builds the grid, swaps both GPUs to MiniCPM-o, runs one warm-up session per server
+(`m6-warmup-gpu*`, not scored), then splits the plans between the GPUs by stream length. The
+servers must be started with `VLLM_OMNI_INPUT_WAIT_TIMEOUT_S=3600`: Stage 2 waits for Talker
+output while the model is silent through long filler, and the default 600 s killed two G=900
+sessions on the first start. Those two records are kept in
+`m6-baseline-gpu1/failed-stall-timeout/` and both plans were rerun.
+
+Score both runs together (LLM on GPU 0 as in [Models](#models), ASR on GPU 1):
+
+```bash
+python -m benchmarks.av_fd_longmem score m6-baseline-gpu0 m6-baseline-gpu1 \
+  --asr-device cuda:1 --llm-url http://127.0.0.1:8200 \
+  --item-categories ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text-categories.csv
+```
+
+### Results (runs 2026-11-27 → 11-28, scored 2026-11-30, runs `m6-baseline-gpu0`, `-gpu1`)
+
+The run was at HEAD 942d602b8; it is marked dirty only because `m4-RESULTS.md` was untracked.
+All 255 plans (51 valid items × 5 lags) ran exactly once. Every session succeeded with no
+epoch change, and every plan still matched its pinned sha256. The client's pacing lag peaked at
+a few ms. One session, `oi-1q1a-0054-1` at G=300, is `audio_clipped`; it is out of window and
+wrong on both channels.
+
+The verdict is the **uncalibrated LLM match** (§4), not the M5 judge, which has not been run
+(τ is untuned).
+
+| Source | G (chunks) | Residency | n | Text correct | ASR correct |
+| --- | --- | --- | --- | --- | --- |
+| OmniInteract | 0 | in | 23 | 23 (100%) | 21 (91%) |
+| | 60 | in | 23 | 20 (87%) | 20 (87%) |
+| | 120 | out | 23 | 0 | 1 (4%) |
+| | 300 | out | 23 | 1 (4%) | 3 (13%) |
+| | 900 | out | 23 | 1 (4%) | 1 (4%) |
+| StreamArena | 0 | in | 28 | 26 (93%) | 20 (71%) |
+| | 30 | in | 28 | 21 (75%) | 13 (46%) |
+| | 120 | out | 28 | 2 (7%) | 1 (4%) |
+| | 300 | out | 28 | 0 | 0 |
+| | 900 | out | 28 | 1 (4%) | 1 (4%) |
+
+By StreamArena stratum (text correct, G = 0 / 30 / 120 / 300 / 900):
+`zh` (10) 9 / 8 / 1 / 0 / 0, `en` (4) 3 / 3 / 0 / 0 / 0, `zh+en` (14) 14 / 10 / 1 / 0 / 1.
+
+- **Residency is a clean step.** Every probe's evicted fraction is 0 or 1. Evidence is in the
+  window at OmniInteract G≤60 and StreamArena G≤30, and out at G≥120. There are no partial
+  probes, so the basic window has no lag where recall can fade gradually.
+- **Recall follows residency.** Text accuracy is 93% in the window and 3% out of it for
+  OmniInteract, and 84% and 4% for StreamArena. The baseline has no memory beyond its window.
+- **StreamArena drops inside the window** (G=0 → G=30: 26 → 21 on text). Of the 9 items correct
+  at G=0 and wrong at G=30:
+    - 2 never take up the question; they keep talking about the backdrop
+    (`sa-JNJQQ9Cqd9M-5`, `-10`);
+    - 2 say they didn't see it;
+    - the rest give a wrong value.
+
+  OmniInteract loses 3 items between G=0 and G=60, all by giving a wrong answer.
+- **Rehearsal** is flagged on 8 probes. None is an out-of-window "correct", so it doesn't inflate
+  the floor.
+
+### Limitations of the current evaluation
+
+1. **The verdict is uncalibrated.** It is one temperature-0 call on the 4-bit Qwen3-30B, and the
+   same `answer_match` prompt also grounded the items, so selection and scoring errors can
+   correlate (§4). Against the 32 M4 listening verdicts it agreed 29/32 on text and 21/32 on ASR.
+2. **The out-of-window floor is partly judge error.** Of the 7 out-of-window probes scored
+   correct on ASR:
+   - 2 are numeric misses the judge accepted (`oi-0039-3` G=300 "19块9毛9" vs 199.00元;
+     `oi-0125-5` G=120/300 "1000毫升" vs 950ml);
+   - 2 are a two-way guess (`oi-0053-1` desktop vs laptop, G=300/900);
+   - 2 need listening (`sa-aIkgxjFVa40-8` G=900 "30 yuan", `sa-JNJQQ9Cqd9M-15` G=120 "三分之一").
+
+   So the real floor is probably at or below the 3–4% shown.
+3. **The ASR channel mixes three error sources.** 16 in-window probes are correct on text and
+   wrong on ASR:
+   - Talker misreads: "165 Hz" spoken as "65", "9 yuan" as "Na yuan", 85% as 15%;
+   - Whisper errors: a hallucinated trailing "Thank you.", 他/她 homophones in zh;
+   - judge strictness: "只猫" vs 猫, merged English words.
+
+   Under §8 (2026-11-30) the benchmark scores the text, so these leave the score. The ASR curve is
+   reported, if at all, as a speech-fidelity diagnostic; it would show what a listener hears.
+4. **"Incorrect" lumps together different failures.** A wrong answer, an abstention and a
+   non-answer all count as incorrect. The M5 classes (`abstained` / `hallucinated`) are needed
+   before claiming the out-of-window failures are confabulation rather than refusal; a glance
+   suggests most are confident wrong answers.
+5. **k=1, small strata.** The StreamArena `en` stratum has 4 items, and one probe is 25 points.
+   With one run per probe, the in-window drops (StreamArena 26 → 21, OmniInteract 23 → 20) are
+   not shown to be a lag effect. The filler before the query differs between lags, so variation
+   from the context and a real effect cannot be told apart.
+6. **Residency is judged at query onset only.** At OmniInteract G=60 the first compaction
+   evicts the evidence about 2 chunks after the answer begins (single-probe check, M1), so a
+   G=60 probe that is "in" at onset can lose the evidence while it is answering.
+7. **The grid cannot show a fading curve for the baseline.** With a clean step between G=60/30
+   and G=120, the baseline's curve is fixed by its window span. Lags between those points
+   would only move the step. The grid's value is as the reference that memory-method arms are
+   compared against at G≥120.
 
 ## Output layout
 

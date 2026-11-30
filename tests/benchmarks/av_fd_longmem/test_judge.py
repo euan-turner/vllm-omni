@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""The M5 judge: channel verdicts, the fixed spoken rule and the judged summary.
+"""The M5 judge: the text verdict and its one-way number check.
 
 External dependencies: none (the judge is faked).
 """
 
 from __future__ import annotations
 
+from fractions import Fraction
+
 import pytest
 
-from benchmarks.av_fd_longmem.evaluate import _summary_markdown
-from benchmarks.av_fd_longmem.judge import channel_verdict, spoken_verdict, text_asr_cer
+from benchmarks.av_fd_longmem.judge import numbers, numbers_consistent, text_verdict
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -22,48 +23,63 @@ def test_an_empty_reply_is_silent_without_asking_the_judge() -> None:
         asked.append(reply)
         return "correct"
 
-    assert channel_verdict(judge, "q", "a", "  ") == "silent"
-    assert channel_verdict(judge, "q", "a", "yes") == "correct"
+    assert text_verdict(judge, "q", "a", "  ").verdict == "silent"
+    assert text_verdict(judge, "q", "a", "yes").verdict == "correct"
     assert asked == ["yes"]
 
 
 def test_an_unknown_judge_verdict_raises() -> None:
     with pytest.raises(ValueError, match="maybe"):
-        channel_verdict(lambda *_: "maybe", "q", "a", "r")
+        text_verdict(lambda *_: "maybe", "q", "a", "r")
 
 
 @pytest.mark.parametrize(
-    ("text", "text_v", "asr", "asr_v", "expected", "rule"),
+    ("text", "expected"),
     [
-        ("165 Hertz.", "correct", "", "silent", "silent", "speech silent"),
-        ("wrong", "hallucinated", "165 hertz", "correct", "correct", "ASR correct"),
-        ("友宝UBOX", "correct", "邮宝UBOX", "hallucinated", "correct", "text correct, CER <= tau"),
-        ("It was 10 yuan.", "correct", "It is how you eat it", "abstained", "listen", "text correct, CER > tau"),
-        ("I don't know", "abstained", "I don't know", "abstained", "abstained", "ASR verdict"),
-        ("Two cars", "partial", "two cars", "partial", "partial", "ASR verdict"),
+        ("四只", {4}),
+        ("95 0毫升", {950}),
+        ("1 93 8年夏天", {1938}),
+        ("199.00元", {199}),
+        ("19块9毛9", {Fraction("19.99")}),
+        ("三分之一", {Fraction(1, 3)}),
+        ("1/3的时间", {Fraction(1, 3)}),
+        ("百分之八十五", {85}),
+        ("Over 85%", {85}),
+        ("Thirty yuan", {30}),
+        ("twenty-five points", {25}),
+        ("someone stone", set()),
     ],
 )  # fmt: skip
-def test_spoken_rule(text: str, text_v: str, asr: str, asr_v: str, expected: str, rule: str) -> None:
-    spoken = spoken_verdict(text, text_v, asr, asr_v, tau=0.3)
-
-    assert (spoken.verdict, spoken.rule) == (expected, rule)
+def test_numbers_reads_digits_numerals_fractions_and_words(text: str, expected: set[Fraction]) -> None:
+    assert numbers(text) == expected
 
 
-def test_text_asr_cer_reads_numerals_as_digits_and_ignores_punctuation() -> None:
-    assert text_asr_cer("一百六十五赫兹。", "165赫兹") == 0.0
-    assert text_asr_cer("abc", "") == 1.0
+@pytest.mark.parametrize(
+    ("reference", "reply", "expected"),
+    [
+        ("199.00元", "之前看到的那口锅是199元。", True),
+        ("199.00元", "价格是19块9毛9。", False),
+        ("950ml", "净含量是1升，也就是1000毫升。", False),
+        ("950ml", "净含量是95 0毫升。", True),
+        ("1/3的时间", "他一生有三分之一的时间都在统计力学中。", True),
+        ("Over 85%", "85 percent.", True),
+        ("4号车13号门", "在4号车，13号门旁边，一共两个人", True),
+        ("四只", "There were four of them.", True),
+        ("30 yuan", "It was free.", None),  # no number in the reply: the LLM decides
+        ("台式电脑", "是2台电脑", None),  # no number in the reference
+        ("二十（20 points）", "20 points in total.", True),  # any alternative may satisfy it
+        ("Used the phone sharing function (touching two phones together)", "the FindX6 Pro's transfer", None),
+    ],
+)  # fmt: skip
+def test_numbers_consistent(reference: str, reply: str, expected: bool | None) -> None:
+    assert numbers_consistent(reference, reply) is expected
 
 
-def test_judged_summary_leads_with_the_spoken_verdict_and_lists_probes_to_listen_to() -> None:
-    row = {"plan_id": "p", "kind": "single", "item_id": "i", "source": "streamarena", "stratum": "en", "query": "q",
-           "gap": 30, "residency": "in", "evicted_frac": 0.0, "transcript": "correct", "asr": "incorrect",
-           "llm_transcript": True, "llm_asr": False, "rehearsed": False, "reply": "r", "answer": "a",
-           "judge_transcript": "correct", "judge_asr": "abstained", "spoken": "listen",
-           "spoken_rule": "text correct, CER > tau", "text_asr_cer": 0.8}  # fmt: skip
+def test_a_number_mismatch_turns_only_a_correct_verdict_into_review() -> None:
+    lenient = text_verdict(lambda *_: "correct", "多少钱？", "199.00元", "19块9毛9。")
+    wrong = text_verdict(lambda *_: "hallucinated", "多少钱？", "199.00元", "19块9毛9。")
+    no_number = text_verdict(lambda *_: "correct", "多少钱？", "199.00元", "很便宜。")
 
-    summary = _summary_markdown("r", [row], llm_primary=True, judged=True)
-
-    assert "Primary verdict: spoken" in summary
-    assert "| 0.00 | correct / abstained | listen | correct / incorrect |" in summary
-    assert "## Spoken verdict needs listening" in summary and "| p | 0.80 |" in summary
-    assert "judge (transcript / asr)" not in _summary_markdown("r", [row], llm_primary=True)
+    assert (lenient.verdict, lenient.llm_verdict, lenient.numbers_consistent) == ("review", "correct", False)
+    assert wrong.verdict == "hallucinated"
+    assert no_number.verdict == "correct"

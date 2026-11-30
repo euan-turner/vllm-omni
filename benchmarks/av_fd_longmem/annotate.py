@@ -151,7 +151,7 @@ JUDGE_VERDICTS = ["correct", "partial", "abstained", "hallucinated"]
 
 JUDGE_ANSWER = Prompt(
     prompt_id="judge_answer",
-    version=1,
+    version=2,
     system=(
         "You grade a reply from a model that watched a video and was later asked a question about it. Compare "
         "the reply with the reference answer and give one verdict:\n"
@@ -164,8 +164,9 @@ JUDGE_ANSWER = Prompt(
         "remember, or it talks about something else.\n"
         "- hallucinated: the reply commits to an answer that is wrong, or lists several options without "
         "committing to the right one.\n"
-        "The reply may be a speech-recognition transcript with misheard words or merged English words; grade "
-        "what it says, not its spelling."
+        "The reply is the model's streamed output text: spaces may be missing between English words or inserted "
+        'inside numbers ("95 0" means 950); grade what it says, not its spelling. Numbers must match the '
+        "reference in value: a different amount, count, year or price is wrong, not a different format."
     ),
     schema=_object({"verdict": {"type": "string", "enum": JUDGE_VERDICTS}}),
     max_tokens=64,
