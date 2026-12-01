@@ -37,6 +37,8 @@ from benchmarks.av_fd_longmem.schema import (
     Item,
     ItemClips,
     QueryClip,
+    SessionPlan,
+    read_json,
     read_jsonl,
     write_json,
     write_jsonl,
@@ -644,6 +646,56 @@ def test_grid_plans_refuse_to_overwrite_a_plan_a_session_ran(tmp_path: Path, mon
     with pytest.raises(ValueError, match="m4-x-basic-g300"):
         build.build_grid_plans(paths, ["x"], filler, models=None)
     assert not list(paths.plans_root.glob("*-basic-g*.json"))
+
+
+def _baseline_grid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SetPaths:
+    from benchmarks.av_fd_longmem import build
+
+    paths, filler, _ = _grid_set(tmp_path)
+    _leaks_on(build, monkeypatch, tmp_path, set())
+    build.build_grid_plans(paths, ["x"], filler, models=None)
+    return paths
+
+
+def test_context_plans_copy_the_baseline_stimulus_with_only_the_condition_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths = _baseline_grid(tmp_path, monkeypatch)
+
+    plans = build.context_plans(paths, ["x"])
+
+    lags = RETENTION_LAGS["omniinteract"]
+    assert [p.plan_id for p in plans] == [f"m4-x-context-g{lag}" for lag in lags]
+    for plan, lag in zip(plans, lags):
+        baseline = read_json(paths.plans_root / f"m4-x-basic-g{lag}.json", SessionPlan)
+        assert plan.condition == build.CONTEXT_ARM_CONDITION
+        assert replace(plan, plan_id=baseline.plan_id, condition=baseline.condition) == baseline
+        assert read_json(paths.plans_root / f"{plan.plan_id}.json", SessionPlan) == plan
+
+
+def test_context_plans_refuse_an_item_without_baseline_plans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths = _baseline_grid(tmp_path, monkeypatch)
+
+    with pytest.raises(FileNotFoundError, match="y: no baseline"):
+        build.context_plans(paths, ["x", "y"])
+    assert not list(paths.plans_root.glob("*-context-g*.json"))
+
+
+def test_context_plans_refuse_to_overwrite_a_plan_a_session_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from benchmarks.av_fd_longmem import build
+
+    paths = _baseline_grid(tmp_path, monkeypatch)
+    (tmp_path / "runs" / "r" / "sessions" / "m4-x-context-g60").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="m4-x-context-g60"):
+        build.context_plans(paths, ["x"])
+    assert not list(paths.plans_root.glob("*-context-g*.json"))
 
 
 def test_cached_chat_reads_a_known_bare_reply_as_its_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

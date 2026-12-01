@@ -28,7 +28,8 @@ Stages, each resumable (LLM/VLM calls are cached, clips are cut deterministicall
 3. ``build_plans``: per item, a G=0 control, its blind control and both modality
    ablations (context window, 60 units), and single-probe retention plans
    (basic window, ``<set>-<item>-basic-g<lag>``). ``build_grid_plans`` adds only the
-   retention plans to a set whose controls already ran (see its docstring). Every
+   retention plans to a set whose controls already ran (see its docstring); ``context_plans``
+   copies them to the context-window arm (``<set>-<item>-context-g<lag>``). Every
    filler clip an item's plans play is checked for leakage by the VLM (frames) and
    by an ASR keyword scan (speech). A hit adds the clip
    to the item's ``filler_exclude`` and all of that item's plans are rebuilt, so
@@ -92,6 +93,14 @@ from benchmarks.av_fd_longmem.tts import synthesise
 ANSWER_TAIL_CHUNKS = 30
 CONTROL_CONDITION = {"window_mode": "context", "context_max_units": 60, "temperature": 0.0}
 RETENTION_CONDITION = {"window_mode": "basic", "temperature": 0.0}
+#: Context-window arm (Euan, 2026-11-30): 100 units is about basic's 8000-token high mark, so residency matches the
+#: baseline at every grid lag and the arm differs only in keeping the text the model said in evicted units.
+CONTEXT_ARM_CONDITION = {
+    "window_mode": "context",
+    "context_max_units": 100,
+    "context_previous_max_tokens": 500,
+    "temperature": 0.0,
+}
 #: First-pass retention grid per source (README Decisions §1; 3600 dropped, Euan 2026-11-27). SA evidence is
 #: ~15 chunks, so G=60 would be partly evicted. G=0 is a basic-window plan of its own: the context-60 G=0
 #: control decides validity only.
@@ -776,6 +785,33 @@ def build_grid_plans(
     write_jsonl(paths.set_root / "items.jsonl", [done.get(item.item_id, item) for item in all_items])
     _write_rows(paths.set_root / "leakage-grid.jsonl", leakage_rows)
     return list(done.values()), all_plans
+
+
+def context_plans(paths: SetPaths, item_ids: Sequence[str]) -> list[SessionPlan]:
+    """The listed items' basic-window retention plans, copied as ``<set>-<item>-context-g<lag>``.
+
+    Only ``condition`` changes (``CONTEXT_ARM_CONDITION``): segments, probes and seed are the baseline's,
+    so the baseline's leakage check covers them. Raises, before writing anything, if an item lacks a
+    baseline plan at any of its source's ``RETENTION_LAGS``, or a plan id to be written was already run by
+    any session under ``runs/``.
+    """
+    plans = []
+    for item_id in item_ids:
+        for lag in RETENTION_LAGS[paths.source]:
+            baseline = paths.plans_root / f"{paths.set_name}-{item_id}-basic-g{lag}.json"
+            if not baseline.exists():
+                raise FileNotFoundError(f"{item_id}: no baseline retention plan {baseline.name}; run grid-plans first")
+            plan = read_json(baseline, SessionPlan)
+            plans.append(
+                replace(plan, plan_id=f"{paths.set_name}-{item_id}-context-g{lag}", condition=CONTEXT_ARM_CONDITION)
+            )
+    run = {d.name for d in paths.out_root.glob("runs/*/sessions/*") if d.is_dir()}
+    already_run = sorted(p.plan_id for p in plans if p.plan_id in run)
+    if already_run:
+        raise ValueError(f"refusing to overwrite plans that sessions already ran: {already_run}")
+    for plan in plans:
+        write_json(paths.plans_root / f"{plan.plan_id}.json", plan)
+    return plans
 
 
 def load_set(paths: SetPaths) -> tuple[list[Item], list[FillerClip]]:

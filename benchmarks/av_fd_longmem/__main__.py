@@ -19,6 +19,7 @@ Stages:
 - ``set-items``: pick an item set's items, speak their queries, cut query clips (needs TTS and VLM servers).
 - ``set-plans``: leakage-checked control, ablation and retention plans for an item set (needs a VLM server).
 - ``grid-plans``: retention plans only, for listed items of a set whose controls already ran (needs LLM and VLM).
+- ``context-plans``: the context-window arm's copies of listed items' basic-window retention plans.
 - ``render-preview``: one plan rendered to an mp4, exactly as streamed, for checking by eye and ear.
 - ``m5-split``: the fixed item-level dev/test split of scored runs for judge calibration.
 - ``m5-sheet``: a blind text-labelling page for one side of the split.
@@ -231,6 +232,17 @@ def _grid_plans(args: argparse.Namespace) -> int:
         unsettled = " LEAKAGE UNSETTLED" if item.leakage_unsettled else ""
         print(f"{item.item_id}: added filler_exclude={item.provenance['grid_filler_exclude']}{unsettled}")
     print(f"{len(plans)} retention plans for {len(items)} items")
+    return 0
+
+
+def _context_plans(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.build import SetPaths, context_plans
+
+    paths = SetPaths(out_root=args.dataset_root, source=args.source, set_name=args.set)
+    prefix = "oi-" if args.source == "omniinteract" else "sa-"
+    item_ids = [i for i in args.items.read_text(encoding="utf-8").split() if i.startswith(prefix)]
+    plans = context_plans(paths, item_ids)
+    print(f"{len(plans)} context-arm plans for {len(item_ids)} items")
     return 0
 
 
@@ -589,6 +601,12 @@ def main(argv: list[str] | None = None) -> int:
     set_stage("set-plans", "Write leakage-checked plans for an item set.", _set_plans)
     grid = set_stage("grid-plans", "Add leakage-checked retention plans for listed items of a run set.", _grid_plans)
     grid.add_argument("--items", type=Path, required=True, help="Item ids, whitespace-separated (both sources).")
+
+    context = stages.add_parser("context-plans", help="Copy listed items' retention plans to the context arm.")
+    context.add_argument("--set", required=True, help="Item set name (plans/<set>).")
+    context.add_argument("--source", choices=["omniinteract", "streamarena"], required=True)
+    context.add_argument("--items", type=Path, required=True, help="Item ids, whitespace-separated (both sources).")
+    context.set_defaults(handler=_context_plans)
 
     preview = stages.add_parser("render-preview", help="Render one plan to an mp4, exactly as streamed.")
     preview.add_argument("plan", type=Path)

@@ -1302,6 +1302,83 @@ By StreamArena stratum (text correct, G = 0 / 30 / 120 / 300 / 900):
    would only move the step. The grid's value is as the reference that memory-method arms are
    compared against at G≥120.
 
+## M6 context-window arm (2026-11-30)
+
+The context window keeps the last `context_max_units` chunks of audio-video and folds the text the
+model said in dropped units into a "previous" prefix of at most `context_previous_max_tokens`
+tokens. Euan chose 100 units and 500 tokens (2026-11-30). 100 units is about the basic window's
+8000-token high mark, so residency matches the baseline at every grid lag and the arm differs
+only in keeping past output as text. `context-plans` copies each `*-basic-g<lag>` plan to
+`*-context-g<lag>`, changing only `condition`. The stimulus is the baseline's, so its leakage
+check carries over and no LLM, VLM or ASR is needed:
+
+```bash
+for src in omniinteract streamarena; do
+  python -m benchmarks.av_fd_longmem context-plans --set m4 --source $src \
+    --items ~/Documents/datasets/av_fd_longmem/labels/m4-valid-items.txt
+done
+```
+
+The sweep was run detached by `<dataset-root>/logs/m6-context/pipeline.sh`, with the same
+deploy, `VLLM_OMNI_INPUT_WAIT_TIMEOUT_S=3600` and per-GPU plan split as the baseline. It runs one
+G=900 smoke plan and stops; `SWEEP=1` runs the rest and skips plans that already have a
+`session.json`:
+
+```bash
+SWEEP=1 setsid nohup ~/Documents/datasets/av_fd_longmem/logs/m6-context/pipeline.sh \
+  > ~/Documents/datasets/av_fd_longmem/logs/m6-context/pipeline.out 2>&1 < /dev/null &
+```
+
+Score, judge and tabulate (`<dataset-root>/logs/m6-context/score.sh` runs these in order). `score`
+was run without `--llm-url`, so the superseded LLM-match column is empty:
+
+```bash
+python -m benchmarks.av_fd_longmem score m6-context-gpu0 m6-context-gpu1 --asr-device cuda:1 \
+  --item-categories ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text-categories.csv
+python -m benchmarks.av_fd_longmem m5-judge m6-context-gpu0 m6-context-gpu1 \
+  --llm-url http://127.0.0.1:8200 --model cyankiwi/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
+  --revision 9d147a264cf647bbfc086468aa5f72d767f90d84 --label qwen3-next-80b-a3b
+python -m benchmarks.av_fd_longmem judge-curve m6-context-gpu0 m6-context-gpu1 --judge qwen3-next-80b-a3b
+```
+
+### Results (runs 2026-11-30 → 12-01, judged 2026-12-01, runs `m6-context-gpu0`, `-gpu1`)
+
+The sweep ran at HEAD f540a6fbb with `context-plans` not yet committed. 253 of 255 sessions
+succeeded with no epoch change; the client's pacing lag peaked at 0.5 s. The verdict is the
+frozen M5 judge; the last column counts only out-of-window `correct` verdicts Euan confirmed by
+hand (§8).
+
+| Source | G (chunks) | Residency | n | Correct | Partial | Abstained | Hallucinated | Silent | Correct (confirmed) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| OmniInteract | 0 | in | 23 | 23 (100%) | 0 | 0 | 0 | 0 | |
+| | 60 | in | 23 | 21 (91%) | 0 | 1 | 1 | 0 | |
+| | 120 | out | 23 | 1 (4%) | 0 | 6 | 16 | 0 | 1 |
+| | 300 | out | 23 | 4 (17%) | 0 | 5 | 14 | 0 | 2 |
+| | 900 | out | 23 | 0 | 0 | 6 | 17 | 0 | 0 |
+| StreamArena | 0 | in | 28 | 24 (86%) | 2 | 1 | 1 | 0 | |
+| | 30 | in | 28 | 20 (71%) | 1 | 6 | 1 | 0 | |
+| | 120 | out | 28 | 0 | 0 | 9 | 19 | 0 | 0 |
+| | 300 | out | 27 | 1 (4%) | 0 | 12 | 14 | 0 | 0 |
+| | 900 | out | 27 | 0 | 0 | 10 | 13 | 4 | 0 |
+
+- **Past output as text does not rescue evicted evidence.** In the window the arm matches the
+  baseline (OmniInteract 96%, StreamArena 79%). Out of it, confirmed recall is 3/69 for
+  OmniInteract and 0/82 for StreamArena, against the baseline's 1–3% floor.
+- **The hand check rejected 3 of the 6 out-of-window `correct` verdicts:** `oi-1q1a-0103-5`
+  G=300 (a countdown 12, 10, … 2 storeys that stops on the reference), `oi-1q1a-0117-5` G=300
+  (a cat "lying on the ground", not on the fan) and `sa-kQxm6yUAjMQ-10` G=300 ("the first dunk"
+  after unrelated, looping narration). Accepted: `oi-1q1a-0013-3` G=300, `oi-1q1a-0031-7` G=300
+  and `oi-1q1a-0103-5` G=120. Euan wants the judge revisited to penalise such spurious answers;
+  a prompt change needs a freshly labelled test set.
+- **The model often degenerates into repetition.** In 48 of 253 sessions one sentence repeats 10
+  or more times (baseline: 0), all at G≥120 (G=900: 30 of 50). 113 sessions have clipped audio
+  (baseline: 1), and median output is 311 tokens (baseline: 84). The G=900 smoke plan
+  (`oi-1q1a-0013-3`) repeated "哎，怎么又回来了？" about 200 times.
+- **Two sessions failed:** `sa-2oitYzhMpoA-10` G=900 and `sa-j_ZPV10bu54-9` G=300. Both streamed
+  in full; the server closed them about 300 s later while Talker output was still backing up.
+  A failed session saves no events, so the close reason is unknown. Both plans succeeded in the
+  baseline. Greedy decoding makes a rerun likely to fail the same way.
+
 ## Output layout
 
 ```text
