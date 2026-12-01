@@ -1222,62 +1222,83 @@ python -m benchmarks.av_fd_longmem score m6-baseline-gpu0 m6-baseline-gpu1 \
   --item-categories ~/Documents/datasets/av_fd_longmem/labels/m4-fine-text-categories.csv
 ```
 
-### Results (runs 2026-11-27 → 11-28, scored 2026-11-30, runs `m6-baseline-gpu0`, `-gpu1`)
+Then judge the text with the frozen M5 judge (§8; served as in the M5 commands) and tabulate:
+
+```bash
+python -m benchmarks.av_fd_longmem m5-judge m6-baseline-gpu0 m6-baseline-gpu1 \
+  --llm-url http://127.0.0.1:8200 --model cyankiwi/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
+  --revision 9d147a264cf647bbfc086468aa5f72d767f90d84 --label qwen3-next-80b-a3b
+python -m benchmarks.av_fd_longmem judge-curve m6-baseline-gpu0 m6-baseline-gpu1 --judge qwen3-next-80b-a3b
+```
+
+`judge-curve` prints the tables below and lists the out-of-window `correct` verdicts that need a
+human check. Its output for this sweep is in `<dataset-root>/logs/m5/baseline-curve.md`.
+
+### Results (runs 2026-11-27 → 11-28, judged 2026-11-30, runs `m6-baseline-gpu0`, `-gpu1`)
 
 The run was at HEAD 942d602b8; it is marked dirty only because `m4-RESULTS.md` was untracked.
 All 255 plans (51 valid items × 5 lags) ran exactly once. Every session succeeded with no
 epoch change, and every plan still matched its pinned sha256. The client's pacing lag peaked at
 a few ms. One session, `oi-1q1a-0054-1` at G=300, is `audio_clipped`; it is out of window and
-wrong on both channels.
+wrong.
 
-The verdict is the **uncalibrated LLM match** (§4), not the M5 judge, which has not been run
-(τ is untuned).
+The verdict is the **frozen M5 judge** (§8: Qwen3-Next-80B-A3B AWQ, `judge_answer@v2`, on the
+model's output text). Every one of these 255 probes also has a human label (the M5 dev and test
+sheets), shown in the last column.
 
-| Source | G (chunks) | Residency | n | Text correct | ASR correct |
-| --- | --- | --- | --- | --- | --- |
-| OmniInteract | 0 | in | 23 | 23 (100%) | 21 (91%) |
-| | 60 | in | 23 | 20 (87%) | 20 (87%) |
-| | 120 | out | 23 | 0 | 1 (4%) |
-| | 300 | out | 23 | 1 (4%) | 3 (13%) |
-| | 900 | out | 23 | 1 (4%) | 1 (4%) |
-| StreamArena | 0 | in | 28 | 26 (93%) | 20 (71%) |
-| | 30 | in | 28 | 21 (75%) | 13 (46%) |
-| | 120 | out | 28 | 2 (7%) | 1 (4%) |
-| | 300 | out | 28 | 0 | 0 |
-| | 900 | out | 28 | 1 (4%) | 1 (4%) |
+| Source | G (chunks) | Residency | n | Correct | Partial | Abstained | Hallucinated | Silent | Correct (human) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| OmniInteract | 0 | in | 23 | 23 (100%) | 0 | 0 | 0 | 0 | 22 |
+| | 60 | in | 23 | 20 (87%) | 0 | 0 | 3 | 0 | 19 |
+| | 120 | out | 23 | 1 (4%) | 0 | 3 | 19 | 0 | 0 |
+| | 300 | out | 23 | 1 (4%) | 1 | 0 | 20 | 1 | 1 |
+| | 900 | out | 23 | 1 (4%) | 1 | 1 | 20 | 0 | 1 |
+| StreamArena | 0 | in | 28 | 24 (86%) | 2 | 1 | 1 | 0 | 25 |
+| | 30 | in | 28 | 20 (71%) | 1 | 6 | 1 | 0 | 19 |
+| | 120 | out | 28 | 1 (4%) | 0 | 9 | 18 | 0 | 1 |
+| | 300 | out | 28 | 0 | 0 | 7 | 20 | 1 | 1 |
+| | 900 | out | 28 | 1 (4%) | 1 | 10 | 16 | 0 | 1 |
 
-By StreamArena stratum (text correct, G = 0 / 30 / 120 / 300 / 900):
-`zh` (10) 9 / 8 / 1 / 0 / 0, `en` (4) 3 / 3 / 0 / 0 / 0, `zh+en` (14) 14 / 10 / 1 / 0 / 1.
+No verdict is `review`. By StreamArena stratum (judge correct, in / out of window):
+`zh` 17/20 / 1/30, `en` 6/8 / 0/12, `zh+en` 21/28 / 1/42.
 
 - **Residency is a clean step.** Every probe's evicted fraction is 0 or 1. Evidence is in the
   window at OmniInteract G≤60 and StreamArena G≤30, and out at G≥120. There are no partial
   probes, so the basic window has no lag where recall can fade gradually.
-- **Recall follows residency.** Text accuracy is 93% in the window and 3% out of it for
-  OmniInteract, and 84% and 4% for StreamArena. The baseline has no memory beyond its window.
-- **StreamArena drops inside the window** (G=0 → G=30: 26 → 21 on text). Of the 9 items correct
-  at G=0 and wrong at G=30:
+- **Recall follows residency.** Accuracy is 93% in the window and 4% out of it for OmniInteract,
+  and 79% and 2% for StreamArena. The baseline has no memory beyond its window.
+- **Out of the window, the model mostly makes up an answer.** OmniInteract: 59 of 69
+  out-of-window probes are `hallucinated` and 4 `abstained`. StreamArena admits it does not know
+  more often: 54 of 84 `hallucinated`, 26 `abstained`.
+- **The out-of-window `correct` verdicts, checked by hand (§8).** The judge calls 5 correct:
+    - `oi-1q1a-0031-7` G=120 is the M5 test false positive (a "no" reply to a yes question).
+      It is also the only rehearsed probe among them.
+    - `oi-1q1a-0053-1` G=300 and G=900 are confirmed, but the question is a two-way guess
+      (desktop or laptop).
+    - `sa-JNJQQ9Cqd9M-15` G=120 and `sa-aIkgxjFVa40-8` G=900 are confirmed.
+
+  The real out-of-window floor is therefore 1–3%. The human StreamArena G=300 count of 1 is
+  `sa-jvEuEu65YE8-5`, the label that looks like a slip (§8 test result).
+- **StreamArena drops inside the window** (G=0 → G=30: 24 → 20). 7 items are correct at G=0 and
+  not at G=30:
     - 2 never take up the question; they keep talking about the backdrop
-    (`sa-JNJQQ9Cqd9M-5`, `-10`);
-    - 2 say they didn't see it;
-    - the rest give a wrong value.
+      (`sa-JNJQQ9Cqd9M-5`, `-10`);
+    - 2 say they didn't see it, and 1 repeats the question back;
+    - 1 gives a wrong count, and 1 is `partial` (the basketball item: "the team in white", not the
+      team name).
 
   OmniInteract loses 3 items between G=0 and G=60, all by giving a wrong answer.
-- **Rehearsal** is flagged on 8 probes. None is an out-of-window "correct", so it doesn't inflate
-  the floor.
 
 ### Limitations of the current evaluation
 
-1. **The verdict is uncalibrated.** It is one temperature-0 call on the 4-bit Qwen3-30B, and the
-   same `answer_match` prompt also grounded the items, so selection and scoring errors can
-   correlate (§4). Against the 32 M4 listening verdicts it agreed 29/32 on text and 21/32 on ASR.
-2. **The out-of-window floor is partly judge error.** Of the 7 out-of-window probes scored
-   correct on ASR:
-   - 2 are numeric misses the judge accepted (`oi-0039-3` G=300 "19块9毛9" vs 199.00元;
-     `oi-0125-5` G=120/300 "1000毫升" vs 950ml);
-   - 2 are a two-way guess (`oi-0053-1` desktop vs laptop, G=300/900);
-   - 2 need listening (`sa-aIkgxjFVa40-8` G=900 "30 yuan", `sa-JNJQQ9Cqd9M-15` G=120 "三分之一").
-
-   So the real floor is probably at or below the 3–4% shown.
+1. **The judge fails its out-of-window false-positive bound by one probe** (§8 test: 1/90,
+   upper bound 5.2%). Out-of-window `correct` verdicts are therefore checked by hand in every arm.
+   The judge is Qwen-family, like the model that grounded the items (§4); no non-Qwen judge was
+   run.
+2. **The previous verdict is superseded.** These results were first scored with the uncalibrated
+   `answer_match` LLM call (§4), which gave OmniInteract 93%/3% and StreamArena 84%/4% in/out
+   on text. It accepted numeric misses (`oi-0039-3` "19块9毛9" vs 199.00元; `oi-0125-5`
+   "1000毫升" vs 950ml) that the M5 judge rejects. `score` still writes that column.
 3. **The ASR channel mixes three error sources.** 16 in-window probes are correct on text and
    wrong on ASR:
    - Talker misreads: "165 Hz" spoken as "65", "9 yuan" as "Na yuan", 85% as 15%;
@@ -1286,12 +1307,10 @@ By StreamArena stratum (text correct, G = 0 / 30 / 120 / 300 / 900):
 
    Under §8 (2026-11-30) the benchmark scores the text, so these leave the score. The ASR curve is
    reported, if at all, as a speech-fidelity diagnostic; it would show what a listener hears.
-4. **"Incorrect" lumps together different failures.** A wrong answer, an abstention and a
-   non-answer all count as incorrect. The M5 classes (`abstained` / `hallucinated`) are needed
-   before claiming the out-of-window failures are confabulation rather than refusal; a glance
-   suggests most are confident wrong answers.
+4. **Labels on zh items rest on machine translation** (§8, accepted risk). The human column
+   includes the two `oi-1q1a-0035-3` translation errors at G=0 and G=60.
 5. **k=1, small strata.** The StreamArena `en` stratum has 4 items, and one probe is 25 points.
-   With one run per probe, the in-window drops (StreamArena 26 → 21, OmniInteract 23 → 20) are
+   With one run per probe, the in-window drops (StreamArena 24 → 20, OmniInteract 23 → 20) are
    not shown to be a lag effect. The filler before the query differs between lags, so variation
    from the context and a real effect cannot be told apart.
 6. **Residency is judged at query onset only.** At OmniInteract G=60 the first compaction

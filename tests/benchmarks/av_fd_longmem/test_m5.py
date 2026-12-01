@@ -20,10 +20,12 @@ from benchmarks.av_fd_longmem.m5 import (
     evaluate_judge,
     judge_runs,
     mcnemar_exact,
+    out_of_window_correct,
     read_labels,
     read_probes,
     sheet_id,
     split_items,
+    verdict_counts,
     write_sheet,
 )
 
@@ -162,3 +164,26 @@ def test_read_labels_maps_sheet_ids_to_plans_and_rejects_gaps(tmp_path: Path) ->
     labels.write_text("sheet_id,human_verdict,note\ns1,correct,\n", encoding="utf-8")
     with pytest.raises(ValueError, match="different sheet ids"):
         read_labels(labels, key)
+
+
+def test_verdict_counts_groups_by_probe_fields_and_flags_out_of_window_correct() -> None:
+    rows = _rows({"oi-0": "omniinteract/zh", "sa-0": "streamarena/en"})
+    judged = {str(row["plan_id"]): {"verdict": "correct" if row["gap"] in (0, 300) else "hallucinated"} for row in rows}
+
+    by_lag = verdict_counts(rows, judged, ("source", "gap", "residency"))
+    by_residency = verdict_counts(rows, judged, ("source", "residency"))
+
+    assert list(by_lag)[:2] == [("omniinteract", 0, "in"), ("omniinteract", 60, "in")]
+    assert by_lag[("streamarena", 300, "out")] == {"correct": 1}
+    assert by_residency[("omniinteract", "out")] == {"hallucinated": 2, "correct": 1}
+    assert out_of_window_correct(rows, judged) == ["m4-oi-0-basic-g300", "m4-sa-0-basic-g300"]
+
+
+def test_verdict_counts_requires_a_verdict_for_every_probe() -> None:
+    rows = _rows({"oi-0": "omniinteract/zh"})
+    judged = {str(row["plan_id"]): {"verdict": "correct"} for row in rows[1:]}
+
+    with pytest.raises(ValueError, match="no verdict for 1 probes"):
+        verdict_counts(rows, judged, ("gap",))
+    with pytest.raises(ValueError, match="no verdict for 1 probes"):
+        out_of_window_correct(rows, judged)

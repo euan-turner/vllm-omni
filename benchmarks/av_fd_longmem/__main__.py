@@ -25,6 +25,8 @@ Stages:
 - ``m5-sheet``: a blind text-labelling page for one side of the split.
 - ``m5-judge``: the M5 judge over scored runs' ``probes.jsonl`` (needs an LLM server; can run on another machine).
 - ``m5-eval``: M5 judges against the human labels of one side of the split (kappa, out-of-window false positives).
+- ``judge-curve``: a frozen judge's accuracy by source and lag over scored runs, and the out-of-window
+  ``correct`` verdicts a human must confirm.
 
 External dependencies: see each stage's module.
 """
@@ -217,6 +219,33 @@ def _m5_eval(args: argparse.Namespace) -> int:
             for second in labels[i + 1 :]:
                 c = compare_judges(human, judges[first], judges[second])
                 print(f"| {first} | {second} | {c['only_first']} | {c['only_second']} | {c['p']:.3f} |")
+    return 0
+
+
+def _judge_curve(args: argparse.Namespace) -> int:
+    from benchmarks.av_fd_longmem.m5 import out_of_window_correct, read_judge, read_probes, verdict_counts
+
+    probes = read_probes(args.dataset_root, args.run_ids)
+    judged = read_judge(args.dataset_root, args.run_ids, args.judge)
+    header = " | ".join(VERDICT_COLUMNS)
+    rule = " --- |" * len(VERDICT_COLUMNS)
+    print(f"## Judge `{args.judge}` over {', '.join(args.run_ids)}: {len(probes)} probes\n")
+    print(f"| Source | G (chunks) | Residency | n | Correct | {header} |")
+    print(f"| --- | --- | --- | --- | --- |{rule}")
+    for (source, gap, residency), counts in verdict_counts(probes, judged, ("source", "gap", "residency")).items():
+        n = sum(counts.values())
+        cells = " | ".join(str(counts[v]) for v in VERDICT_COLUMNS)
+        print(f"| {source} | {gap} | {residency} | {n} | {counts['correct'] / n:.0%} | {cells} |")
+    print(f"\n| Source | Stratum | Residency | n | Correct | {header} |")
+    print(f"| --- | --- | --- | --- | --- |{rule}")
+    for (source, stratum, residency), counts in verdict_counts(
+        probes, judged, ("source", "stratum", "residency")
+    ).items():
+        n = sum(counts.values())
+        cells = " | ".join(str(counts[v]) for v in VERDICT_COLUMNS)
+        print(f"| {source} | {stratum} | {residency} | {n} | {counts['correct'] / n:.0%} | {cells} |")
+    flagged = out_of_window_correct(probes, judged)
+    print(f"\nOut-of-window `correct` verdicts to confirm by hand ({len(flagged)}): {flagged or 'none'}")
     return 0
 
 
@@ -643,6 +672,11 @@ def main(argv: list[str] | None = None) -> int:
     m5_eval.add_argument("--labels", type=Path, help="Default: <dataset-root>/labels/m5-<part>-labels.csv.")
     m5_eval.add_argument("--key", type=Path, help="Default: <dataset-root>/labels/m5-keys/<part>.jsonl.")
     m5_eval.set_defaults(handler=_m5_eval)
+
+    curve = stages.add_parser("judge-curve", help="A judge's accuracy by source and lag over scored runs.")
+    curve.add_argument("run_ids", nargs="+")
+    curve.add_argument("--judge", required=True, help="Label under runs/<run_id>/judge/.")
+    curve.set_defaults(handler=_judge_curve)
 
     args = parser.parse_args(argv)
     return args.handler(args)

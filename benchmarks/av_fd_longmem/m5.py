@@ -15,6 +15,9 @@
   collapsed to correct vs not (``review`` is not correct): Cohen's kappa, the false-positive count on
   out-of-window probes with its one-sided Clopper-Pearson upper bound, the ``review`` rate, and exact
   McNemar between two judges on which probes each gets right.
+- ``verdict_counts`` / ``out_of_window_correct``: a frozen judge's verdicts over every probe of
+  finished runs, grouped for an accuracy curve, and the out-of-window ``correct`` verdicts that a
+  human must confirm before they count as recall.
 
 Design: README "Decisions for M4 onwards" §8.
 External dependencies: an LLM behind ``llm.CachedChat`` (``judge_runs``, through the caller's judge).
@@ -296,3 +299,34 @@ def compare_judges(
     only_first = sum(right(first, p) and not right(second, p) for p in scored)
     only_second = sum(right(second, p) and not right(first, p) for p in scored)
     return {"only_first": only_first, "only_second": only_second, "p": mcnemar_exact(only_first, only_second)}
+
+
+def _verdicts(probes: Sequence[dict[str, object]], judged: dict[str, dict[str, object]]) -> dict[str, str]:
+    missing = sorted(str(row["plan_id"]) for row in probes if row["plan_id"] not in judged)
+    if missing:
+        raise ValueError(f"judge has no verdict for {len(missing)} probes, e.g. {missing[:3]}")
+    return {str(row["plan_id"]): str(judged[str(row["plan_id"])]["verdict"]) for row in probes}
+
+
+def verdict_counts(
+    probes: Sequence[dict[str, object]], judged: dict[str, dict[str, object]], keys: Sequence[str]
+) -> dict[tuple[object, ...], Counter[str]]:
+    """The judge's verdict counts per group of probes, grouped by the probe fields ``keys``, in sorted group order.
+
+    Raises when a probe has no verdict.
+    """
+    verdicts = _verdicts(probes, judged)
+    groups: dict[tuple[object, ...], Counter[str]] = {}
+    for row in probes:
+        groups.setdefault(tuple(row[k] for k in keys), Counter())[verdicts[str(row["plan_id"])]] += 1
+    return dict(sorted(groups.items()))
+
+
+def out_of_window_correct(probes: Sequence[dict[str, object]], judged: dict[str, dict[str, object]]) -> list[str]:
+    """Plan ids of out-of-window probes the judge calls ``correct``: each needs a human check (README §8)."""
+    verdicts = _verdicts(probes, judged)
+    return sorted(
+        str(row["plan_id"])
+        for row in probes
+        if row["residency"] == "out" and verdicts[str(row["plan_id"])] == "correct"
+    )
